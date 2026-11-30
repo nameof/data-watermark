@@ -319,7 +319,7 @@ public class WatermarkerTest {
         Watermarker watermarker = new Watermarker(new WatermarkConfig(SECRET));
 
         WatermarkResult<List<Map<String, Object>>> r1 =
-                watermarker.embed(createTestTable(10), null, PAYLOAD);
+                watermarker.embed(createTestTable(10), (List<String>) null, PAYLOAD);
         assertFalse("null 列名应失败", r1.isSuccess());
 
         WatermarkResult<List<Map<String, Object>>> r2 =
@@ -331,7 +331,7 @@ public class WatermarkerTest {
     public void testExtractEmptyColumnsRejected() {
         Watermarker watermarker = new Watermarker(new WatermarkConfig(SECRET));
 
-        WatermarkResult<String> r = watermarker.extract(createTestTable(10), null);
+        WatermarkResult<String> r = watermarker.extract(createTestTable(10), (List<String>) null);
         assertFalse("null 列名提取应失败", r.isSuccess());
     }
 

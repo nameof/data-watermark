@@ -1,7 +1,9 @@
 package io.github.nameof.watermark.core;
 
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * 水印操作结果，用于 embed 和 extract 方法的返回值。
@@ -36,6 +38,12 @@ public class WatermarkResult<T> {
 
     /** 提取置信度（0-100%），-1 表示未计算 */
     private double confidence = -1;
+
+    /** 每列实际被修改的单元格数（embed 成功时设置；extract 与 Values API 路径不设置，默认空 map） */
+    private Map<String, Integer> modifiedCellsByColumn = Collections.emptyMap();
+
+    /** 实际被修改的行数（≥1 列被改的行），-1 表示未计算 */
+    private int modifiedRowCount = -1;
 
     private WatermarkResult(boolean success, T data, String message,
                             List<String> watermarkedColumns, int repetition) {
@@ -181,6 +189,43 @@ public class WatermarkResult<T> {
      */
     public WatermarkResult<T> setConfidence(double confidence) {
         this.confidence = confidence;
+        return this;
+    }
+
+    // ==================== 按列修改统计（embed 路径） ====================
+
+    /**
+     * 获取每列实际被修改的单元格数（不可变视图）。
+     * <p>仅 embed 成功路径会设置；extract 路径与 Values API 路径返回空 map。</p>
+     */
+    public Map<String, Integer> getModifiedCellsByColumn() {
+        return Collections.unmodifiableMap(modifiedCellsByColumn);
+    }
+
+    /**
+     * 获取实际被修改的行数（≥1 列被改的行）。
+     *
+     * @return 修改行数；-1 表示未计算（失败结果、extract 路径、Values API 路径）
+     */
+    public int getModifiedRowCount() {
+        return modifiedRowCount;
+    }
+
+    /**
+     * 设置按列修改统计（内部使用）。
+     */
+    public WatermarkResult<T> setModifiedCellsByColumn(Map<String, Integer> cellsByColumn) {
+        this.modifiedCellsByColumn = cellsByColumn == null
+                ? Collections.<String, Integer>emptyMap()
+                : new LinkedHashMap<>(cellsByColumn);
+        return this;
+    }
+
+    /**
+     * 设置实际修改行数（内部使用）。
+     */
+    public WatermarkResult<T> setModifiedRowCount(int modifiedRowCount) {
+        this.modifiedRowCount = modifiedRowCount;
         return this;
     }
 

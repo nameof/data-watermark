@@ -74,7 +74,7 @@ public class Watermarker {
      * 头部开销从 24 槽降为 8 槽（省下的槽位全部给载荷，R 相应提高）。
      * </p>
      */
-    private static final int HEADER_CELLS = HEADER_BITS; // 8
+    static final int HEADER_CELLS = HEADER_BITS; // 8
     /**
      * 提取时允许的"零票槽"上限。
      * <p>
@@ -174,6 +174,96 @@ public class Watermarker {
     }
 
     /**
+     * <b>逐列</b>扫描数据，返回每列支持的水印类型（列级决策入口）。
+     *
+     * <p>与 {@link #canWatermark(List, List)}（整表并集）的区别：本方法保留列归属，
+     * 供调用方做「列 → 策略」决策后传入 {@link #embed(List, Map, String)}。
+     * 列内无任何可嵌入值时对应集合为空（键仍保留，便于调用方遍历）。</p>
+     *
+     * @param table   表数据
+     * @param columns 待检测的列名列表
+     * @return 列名 → 该列支持的水印类型集合（不可变，LinkedHashMap 保持列序）
+     */
+    public Map<String, Set<WatermarkType>> canWatermarkByColumn(
+            List<Map<String, Object>> table, List<String> columns) {
+        Map<String, Set<WatermarkType>> result = new LinkedHashMap<>();
+        if (table == null || table.isEmpty() || columns == null || columns.isEmpty()) return result;
+        for (String col : columns) {
+            Set<WatermarkType> types = new LinkedHashSet<>();
+            for (Map<String, Object> row : table) {
+                Object value = row.get(col);
+                if (value == null) continue;
+                for (BitCarrierStrategy s : bitStrategies) {
+                    if (s.canWatermark(value)) types.add(s.type());
+                }
+                for (SimpleWatermarkStrategy s : simpleStrategies) {
+                    if (s.canWatermark(value)) types.add(s.type());
+                }
+            }
+            result.put(col, Collections.unmodifiableSet(types));
+        }
+        return result;
+    }
+
+    /**
+     * 列级能力与容量分析（列级决策的数据来源）。
+     *
+     * <p>逐列返回 {@link ColumnAnalysis}：支持的策略类型、非空单元格数、
+     * 独立投票者数（列内 stableKey 去重）以及按载荷字节数估算的 bit 重复因子。</p>
+     *
+     * <p><b>口径提示</b>：{@link ColumnAnalysis#getDistinctVoters()} 是列内去重；
+     * 多列联合嵌入时槽位池全局去重（跨列相同值只算 1 票），
+     * 跨列联合预估请使用 {@link #countDistinctVoters(List, List)}。</p>
+     *
+     * @param table   表数据
+     * @param columns 待分析的列名列表
+     * @param payload 水印载荷（仅取 UTF-8 字节数做容量口径，可为 null——此时容量方法按 0 字节语义不可用）
+     * @return 每列的分析结果（保持列序）；table/columns 非法时返回空列表
+     */
+    public List<ColumnAnalysis> analyzeColumns(List<Map<String, Object>> table,
+                                               List<String> columns, String payload) {
+        List<ColumnAnalysis> result = new ArrayList<>();
+        if (table == null || table.isEmpty() || columns == null || columns.isEmpty()) return result;
+        int minRepetition = config.getMinRepetition();
+        for (String col : columns) {
+            LinkedHashSet<WatermarkType> types = new LinkedHashSet<>();
+            int nonNullCells = 0;
+            Set<String> keys = new HashSet<>();
+            for (Map<String, Object> row : table) {
+                Object value = row.get(col);
+                if (value == null) continue;
+                nonNullCells++;
+                keys.add(stableKey(value));
+                for (BitCarrierStrategy s : bitStrategies) {
+                    if (s.canWatermark(value)) types.add(s.type());
+                }
+                for (SimpleWatermarkStrategy s : simpleStrategies) {
+                    if (s.canWatermark(value)) types.add(s.type());
+                }
+            }
+            result.add(new ColumnAnalysis(col, types, nonNullCells, keys.size(), minRepetition));
+        }
+        return result;
+    }
+
+    /**
+     * 统计指定列中<b>跨列全局去重</b>后的独立投票者数（stableKey 口径）。
+     * <p>这是 bit-level 多列联合嵌入时槽位池的真实容量口径：
+     * 跨列相同值的单元格共享同一槽位、只贡献 1 票。</p>
+     */
+    public int countDistinctVoters(List<Map<String, Object>> table, List<String> columns) {
+        if (table == null || table.isEmpty() || columns == null || columns.isEmpty()) return 0;
+        Set<String> keys = new HashSet<>();
+        for (Map<String, Object> row : table) {
+            for (String col : columns) {
+                Object value = row.get(col);
+                if (value != null) keys.add(stableKey(value));
+            }
+        }
+        return keys.size();
+    }
+
+    /**
      * 嵌入水印。
      * <p>
      * strategies 为 null 时自动选择策略（bit-level 优先，容量不足降级 simple）。
@@ -204,25 +294,129 @@ public class Watermarker {
         }
 
         // 确定要使用的策略
-        boolean useBit = true;
         List<WatermarkType> effectiveTypes = strategies;
         if (effectiveTypes == null || effectiveTypes.isEmpty()) {
             effectiveTypes = autoSelectStrategies(table, columns, payload);
         }
 
-        // 判断是否包含 simple 类型
-        for (WatermarkType t : effectiveTypes) {
-            if (!t.isBitLevel()) {
-                useBit = false;
-                break;
-            }
+        // 旧签名 = 「每列同一策略白名单」的列级计划特例，与新 plan API 走同一入口
+        return embedByPlan(table, uniformPlan(columns, effectiveTypes), payload);
+    }
+
+    /**
+     * 嵌入水印（<b>按列指定策略白名单</b>，列级决策入口）。
+     *
+     * <p>计划语义：</p>
+     * <ul>
+     *   <li>{@code columnTypes.get(col) == null} → 该列<b>自动选择</b>策略
+     *       （按该列单独评估：bit 优先、容量不足降级 simple）；</li>
+     *   <li>空列表 → <b>跳过</b>该列（不嵌入、不报错）；</li>
+     *   <li>列表中含任一 simple 类型 → 该列走 simple 路径（与旧 API 的整体判定一致）；
+     *       全部为 bit 类型 → 该列走 bit 路径；</li>
+     *   <li>计划外的列不受影响；计划中的列在数据中不存在时天然无值、被跳过；</li>
+     *   <li>混合计划（部分列 bit、部分列 simple）：先嵌入 bit 列，再在其结果上嵌入 simple 列，
+     *       统计合并；任一路径失败则整体失败。</li>
+     * </ul>
+     * <p><b>槽位口径不变</b>：bit 列仍共享全局槽位池（槽位只由值内容的稳定键决定，
+     * 跨列相同值只算 1 票），老数据兼容。</p>
+     *
+     * @param table       表数据
+     * @param columnTypes 列名 → 策略白名单（LinkedHashMap 保持列序；null 值表示该列自动）
+     * @param payload     水印载荷
+     * @return 嵌入结果（含按列修改统计）
+     */
+    public WatermarkResult<List<Map<String, Object>>> embed(
+            List<Map<String, Object>> table,
+            Map<String, List<WatermarkType>> columnTypes, String payload) {
+
+        if (table == null || table.isEmpty())
+            return WatermarkResult.failure("表数据为空");
+        if (payload == null || payload.isEmpty())
+            return WatermarkResult.failure("水印载荷为空");
+        if (columnTypes == null || columnTypes.isEmpty())
+            return WatermarkResult.failure("列计划为空");
+
+        // 载荷长度校验（与旧路径同口径、同顺序：先校验再做策略选择）
+        int payloadBytes = payload.getBytes(StandardCharsets.UTF_8).length;
+        if (payloadBytes > MAX_PAYLOAD_BYTES) {
+            return WatermarkResult.failure("水印载荷过长: " + payloadBytes
+                    + " 字节，最大支持 " + MAX_PAYLOAD_BYTES + " 字节");
         }
 
-        if (useBit) {
-            return embedBitLevel(table, columns, payload, effectiveTypes);
-        } else {
-            return embedSimple(table, columns, payload, effectiveTypes);
+        // 归一化计划：null 值列 → 逐列自动选择；空列表 → 跳过
+        LinkedHashMap<String, List<WatermarkType>> plan = new LinkedHashMap<>();
+        for (Map.Entry<String, List<WatermarkType>> e : columnTypes.entrySet()) {
+            List<WatermarkType> types = e.getValue();
+            if (types == null) {
+                types = autoSelectStrategies(table, Collections.singletonList(e.getKey()), payload);
+            } else if (types.isEmpty()) {
+                continue;
+            }
+            plan.put(e.getKey(), types);
         }
+        if (plan.isEmpty())
+            return WatermarkResult.failure("列计划中没有可嵌入的列");
+
+        return embedByPlan(table, plan, payload);
+    }
+
+    /**
+     * 统一嵌入入口：按 plan 分区（全 bit 列 / 含 simple 列）后串行执行，合并结果与统计。
+     */
+    private WatermarkResult<List<Map<String, Object>>> embedByPlan(
+            List<Map<String, Object>> table,
+            LinkedHashMap<String, List<WatermarkType>> plan, String payload) {
+
+        LinkedHashMap<String, List<WatermarkType>> bitCols = new LinkedHashMap<>();
+        LinkedHashMap<String, List<WatermarkType>> simpleCols = new LinkedHashMap<>();
+        for (Map.Entry<String, List<WatermarkType>> e : plan.entrySet()) {
+            boolean hasSimple = false;
+            for (WatermarkType t : e.getValue()) {
+                if (!t.isBitLevel()) { hasSimple = true; break; }
+            }
+            if (hasSimple) simpleCols.put(e.getKey(), e.getValue());
+            else bitCols.put(e.getKey(), e.getValue());
+        }
+
+        List<Map<String, Object>> current = table;
+        WatermarkResult<List<Map<String, Object>>> bitResult = null;
+        WatermarkResult<List<Map<String, Object>>> simpleResult = null;
+
+        if (!bitCols.isEmpty()) {
+            bitResult = embedBitLevel(current, bitCols, payload);
+            if (!bitResult.isSuccess()) return bitResult;
+            current = bitResult.getData();
+        }
+        if (!simpleCols.isEmpty()) {
+            simpleResult = embedSimple(current, simpleCols, payload);
+            if (!simpleResult.isSuccess()) return simpleResult;
+            current = simpleResult.getData();
+        }
+
+        // 合并两条路径的结果
+        Set<String> usedColumns = new LinkedHashSet<>();
+        int repetition = 0;
+        WatermarkType primaryType = null;
+        if (bitResult != null) {
+            usedColumns.addAll(bitResult.getWatermarkedColumns());
+            repetition = bitResult.getRepetition();
+            primaryType = bitResult.getWatermarkType();
+        }
+        if (simpleResult != null) {
+            usedColumns.addAll(simpleResult.getWatermarkedColumns());
+            if (bitResult == null) repetition = simpleResult.getRepetition();
+            if (primaryType == null) primaryType = simpleResult.getWatermarkType();
+        }
+
+        WatermarkResult<List<Map<String, Object>>> r =
+                WatermarkResult.embedSuccess(current, new ArrayList<>(usedColumns), repetition);
+        r.setWatermarkType(primaryType);
+
+        // 按列修改统计：对比原始表与最终结果（对两条路径统一、且对旧签名同样生效）
+        ModificationStats stats = collectModificationStats(table, current, plan.keySet());
+        r.setModifiedCellsByColumn(stats.cellsByColumn);
+        r.setModifiedRowCount(stats.modifiedRows);
+        return r;
     }
 
     /**
@@ -270,9 +464,67 @@ public class Watermarker {
         if (columns == null || columns.isEmpty())
             return WatermarkResult.failure("列名列表为空");
 
+        return extractByPlan(table, uniformPlan(columns, types));
+    }
+
+    /**
+     * 提取水印（<b>按列指定候选策略白名单</b>）。
+     *
+     * <p>与嵌入端 {@link #embed(List, Map, String)} 的计划语义对应：</p>
+     * <ul>
+     *   <li>列的白名单<b>全部为 bit 类型</b> → 仅参与 bit 档提取；</li>
+     *   <li>白名单<b>含任一 simple 类型</b> → 仅参与 simple 档提取；</li>
+     *   <li>{@code null} → 两档都尝试（等价于旧 API 传 null 的行为）；</li>
+     *   <li>空列表 → 跳过该列。</li>
+     * </ul>
+     * <p>白名单是<b>候选过滤</b>而非逐格路由依据：simple 档按单元格上的水印痕迹
+     * 短路探测；bit 档按白名单过滤路由。两档都成功时取置信度高者。</p>
+     *
+     * @param table       表数据
+     * @param columnTypes 列名 → 候选策略白名单（LinkedHashMap 保持列序；null 表示不限）
+     * @return 提取结果
+     */
+    public WatermarkResult<String> extract(List<Map<String, Object>> table,
+                                           Map<String, List<WatermarkType>> columnTypes) {
+        if (table == null || table.isEmpty())
+            return WatermarkResult.failure("表数据为空");
+        if (columnTypes == null || columnTypes.isEmpty())
+            return WatermarkResult.failure("列计划为空");
+
+        return extractByPlan(table, columnTypes);
+    }
+
+    /**
+     * 统一提取入口：按 plan 分区后分别尝试 bit / simple 两档，取置信度高者。
+     */
+    private WatermarkResult<String> extractByPlan(List<Map<String, Object>> table,
+                                                  Map<String, List<WatermarkType>> columnTypes) {
+        LinkedHashMap<String, List<WatermarkType>> bitCols = new LinkedHashMap<>();
+        LinkedHashMap<String, List<WatermarkType>> simpleCols = new LinkedHashMap<>();
+        for (Map.Entry<String, List<WatermarkType>> e : columnTypes.entrySet()) {
+            List<WatermarkType> types = e.getValue();
+            if (types != null && types.isEmpty()) continue; // 空列表 → 跳过
+            if (types == null) {
+                // 不限 → 两档都尝试（与旧 API 全局 null 语义一致）
+                bitCols.put(e.getKey(), null);
+                simpleCols.put(e.getKey(), null);
+                continue;
+            }
+            boolean hasSimple = false;
+            for (WatermarkType t : types) {
+                if (!t.isBitLevel()) { hasSimple = true; break; }
+            }
+            if (hasSimple) simpleCols.put(e.getKey(), types);
+            else bitCols.put(e.getKey(), types);
+        }
+
         // 尝试两种模式的提取
-        WatermarkResult<String> bitResult = extractBitLevel(table, columns, types);
-        WatermarkResult<String> simpleResult = extractSimple(table, columns, types);
+        WatermarkResult<String> bitResult = bitCols.isEmpty()
+                ? WatermarkResult.failure("无 bit 候选列")
+                : extractBitLevel(table, bitCols);
+        WatermarkResult<String> simpleResult = simpleCols.isEmpty()
+                ? WatermarkResult.failure("无 simple 候选列")
+                : extractSimple(table, simpleCols);
 
         boolean bitOk = bitResult.isSuccess();
         boolean simpleOk = simpleResult.isSuccess();
@@ -428,14 +680,14 @@ public class Watermarker {
     // ==================== Bit-level 嵌入/提取 ====================
 
     /**
-     * Bit-level 嵌入（两段式编码 + 交叉分配）。
+     * Bit-level 嵌入（两段式编码 + 交叉分配）。列白名单按 {@code bitCols} 逐列生效。
      */
     private WatermarkResult<List<Map<String, Object>>> embedBitLevel(
-            List<Map<String, Object>> table, List<String> columns,
-            String payload, List<WatermarkType> types) {
+            List<Map<String, Object>> table, LinkedHashMap<String, List<WatermarkType>> bitCols,
+            String payload) {
 
-        // 1. 扫描可嵌入单元格（只扫描指定类型对应的策略）
-        List<CellRef> cells = scanCellsForBit(table, columns, types);
+        // 1. 扫描可嵌入单元格（每列按该列的白名单路由）
+        List<CellRef> cells = scanCellsForBit(table, bitCols);
         int M = cells.size();
         if (M == 0) return WatermarkResult.failure("没有找到可嵌入水印的单元格");
         if (M <= HEADER_CELLS)
@@ -507,7 +759,7 @@ public class Watermarker {
         for (int i = 0; i < M; i++) {
             CellRef cell = cells.get(i);
             Object value = result.get(cell.row).get(cell.column);
-            BitCarrierStrategy strategy = findBitStrategy(value, types);
+            BitCarrierStrategy strategy = findBitStrategy(value, cell.columnTypes);
             if (strategy == null) continue;
 
             int slot = cellSlots[i];
@@ -531,10 +783,13 @@ public class Watermarker {
                 usedColumns.add(cell.column);
         }
 
-        // 确定主水印类型（取第一个 bit-level 类型）
+        // 确定主水印类型（按列序遍历各列白名单，取第一个 bit-level 类型）
         WatermarkType primaryType = null;
-        for (WatermarkType t : types) {
-            if (t.isBitLevel()) { primaryType = t; break; }
+        for (List<WatermarkType> colTypes : bitCols.values()) {
+            for (WatermarkType t : colTypes) {
+                if (t != null && t.isBitLevel()) { primaryType = t; break; }
+            }
+            if (primaryType != null) break;
         }
 
         WatermarkResult<List<Map<String, Object>>> r =
@@ -547,13 +802,12 @@ public class Watermarker {
      * Bit-level 提取。
      */
     /**
-     * Bit-level 提取（稳定键哈希分桶 + 候选扫描）。
-     *
-     * @param types 与嵌入端一致的策略白名单；null 表示不限（自动选择路径）
+     * Bit-level 提取（稳定键哈希分桶 + 候选扫描）。每列按 {@code bitCols} 中该列的白名单路由；
+     * 白名单为 null 表示该列不限（尝试全部 bit 策略）。
      */
-    private WatermarkResult<String> extractBitLevel(List<Map<String, Object>> table, List<String> columns,
-                                                    List<WatermarkType> types) {
-        List<CellRef> cells = scanCellsForBit(table, columns, types);
+    private WatermarkResult<String> extractBitLevel(List<Map<String, Object>> table,
+                                                    LinkedHashMap<String, List<WatermarkType>> bitCols) {
+        List<CellRef> cells = scanCellsForBit(table, bitCols);
         int M = cells.size();
         if (M <= HEADER_CELLS)
             return WatermarkResult.failure("可提取单元格不足，无法还原水印");
@@ -564,7 +818,7 @@ public class Watermarker {
         for (int i = 0; i < M; i++) {
             CellRef cell = cells.get(i);
             hashes[i] = mixHash(stableKey(cell.value), 0);
-            BitCarrierStrategy strategy = findBitStrategy(cell.value, types);
+            BitCarrierStrategy strategy = findBitStrategy(cell.value, cell.columnTypes);
             bits[i] = strategy == null ? -1
                     : strategy.extract(cell.value, config.getSecret(), cellSeed(cell.row, cell.colIndex));
         }
@@ -679,11 +933,11 @@ public class Watermarker {
     // ==================== Simple 嵌入/提取 ====================
 
     /**
-     * Simple 嵌入（每个单元格独立承载完整载荷）。
+     * Simple 嵌入（每个单元格独立承载完整载荷）。每列按 {@code simpleCols} 中该列的白名单路由。
      */
     private WatermarkResult<List<Map<String, Object>>> embedSimple(
-            List<Map<String, Object>> table, List<String> columns,
-            String payload, List<WatermarkType> types) {
+            List<Map<String, Object>> table, LinkedHashMap<String, List<WatermarkType>> simpleCols,
+            String payload) {
 
         // 深拷贝
         List<Map<String, Object>> result = new ArrayList<>(table.size());
@@ -694,11 +948,12 @@ public class Watermarker {
 
         for (int r = 0; r < result.size(); r++) {
             Map<String, Object> row = result.get(r);
-            for (String col : columns) {
+            for (Map.Entry<String, List<WatermarkType>> e : simpleCols.entrySet()) {
+                String col = e.getKey();
                 Object value = row.get(col);
                 if (value == null) continue;
 
-                SimpleWatermarkStrategy strategy = findSimpleStrategy(value, types);
+                SimpleWatermarkStrategy strategy = findSimpleStrategy(value, e.getValue());
                 if (strategy != null) {
                     long seed = rowSeed(r);
                     String embedded = strategy.embed(value, payload, config.getSecret(), seed);
@@ -713,10 +968,13 @@ public class Watermarker {
             return WatermarkResult.failure("没有找到可嵌入水印的单元格");
         }
 
-        // 确定主水印类型
+        // 确定主水印类型（按列序遍历各列白名单，取第一个 simple 类型）
         WatermarkType primaryType = null;
-        for (WatermarkType t : types) {
-            if (!t.isBitLevel()) { primaryType = t; break; }
+        for (List<WatermarkType> colTypes : simpleCols.values()) {
+            for (WatermarkType t : colTypes) {
+                if (t != null && !t.isBitLevel()) { primaryType = t; break; }
+            }
+            if (primaryType != null) break;
         }
 
         WatermarkResult<List<Map<String, Object>>> r =
@@ -737,23 +995,22 @@ public class Watermarker {
      * "第一个命中"的口径一致）。
      * </p>
      *
-     * @param types 候选策略过滤（按注册顺序筛选）；null/空表示全部候选
+     * @param simpleCols 列名 → 候选策略白名单（按注册顺序筛选，null 表示该列全部候选）
      */
-    private WatermarkResult<String> extractSimple(List<Map<String, Object>> table, List<String> columns,
-                                                  List<WatermarkType> types) {
-        List<SimpleWatermarkStrategy> candidates = candidateSimpleStrategies(types);
+    private WatermarkResult<String> extractSimple(List<Map<String, Object>> table,
+                                                  LinkedHashMap<String, List<WatermarkType>> simpleCols) {
         Map<String, Integer> votes = new LinkedHashMap<>();
         Map<WatermarkType, Integer> typeVotes = new EnumMap<>(WatermarkType.class);
         int totalExtracted = 0;
 
         for (int r = 0; r < table.size(); r++) {
             Map<String, Object> row = table.get(r);
-            for (String col : columns) {
-                Object value = row.get(col);
+            for (Map.Entry<String, List<WatermarkType>> e : simpleCols.entrySet()) {
+                Object value = row.get(e.getKey());
                 if (value == null) continue;
 
                 long seed = rowSeed(r);
-                for (SimpleWatermarkStrategy strategy : candidates) {
+                for (SimpleWatermarkStrategy strategy : candidateSimpleStrategies(e.getValue())) {
                     String extracted = strategy.extract(value, config.getSecret(), seed);
                     if (extracted != null && isPlausiblePayload(extracted)) {
                         votes.merge(extracted, 1, Integer::sum);
@@ -779,7 +1036,7 @@ public class Watermarker {
             }
         }
 
-        Set<String> usedColumns = new LinkedHashSet<>(columns);
+        Set<String> usedColumns = new LinkedHashSet<>(simpleCols.keySet());
         double conf = totalExtracted > 0 ? (maxVotes * 100.0 / totalExtracted) : -1;
 
         // 水印类型按"实际命中的策略"多数票判定（修复此前按 canWatermark 取第一个、恒报 SUFFIX_MARKER 的误报）
@@ -825,7 +1082,7 @@ public class Watermarker {
             List<Map<String, Object>> table, List<String> columns, String payload) {
 
         // 先尝试 bit-level
-        List<CellRef> bitCells = scanCellsForBit(table, columns, null);
+        List<CellRef> bitCells = scanCellsForBit(table, uniformPlan(columns, null));
         int M = bitCells.size();
         if (M > HEADER_CELLS) {
             byte[] encoded = encodePayload(payload);
@@ -878,6 +1135,58 @@ public class Watermarker {
         List<WatermarkType> fallback = new ArrayList<>();
         for (BitCarrierStrategy s : bitStrategies) fallback.add(s.type());
         return fallback;
+    }
+
+    /**
+     * 把列名列表展开成「每列同一白名单」的列计划（旧 List 签名与 plan API 的桥接）。
+     * {@code types} 可为 null（表示各列不限/由调用方先做自动选择）。
+     */
+    private static LinkedHashMap<String, List<WatermarkType>> uniformPlan(
+            List<String> columns, List<WatermarkType> types) {
+        LinkedHashMap<String, List<WatermarkType>> plan = new LinkedHashMap<>();
+        for (String col : columns) plan.put(col, types);
+        return plan;
+    }
+
+    /**
+     * 最低重复因子（供 Database 层构造容量分析结果）。
+     */
+    public int getMinRepetition() {
+        return config.getMinRepetition();
+    }
+
+    // ---------- 按列修改统计 ----------
+
+    /** 嵌入前后的差集统计结果。 */
+    private static final class ModificationStats {
+        final Map<String, Integer> cellsByColumn = new LinkedHashMap<>();
+        int modifiedRows = 0;
+    }
+
+    /**
+     * 对比原始表与嵌入后的表，统计每列被修改的单元格数与实际修改行数。
+     * 对两条嵌入路径（bit/simple）与新旧签名统一生效。
+     */
+    private static ModificationStats collectModificationStats(List<Map<String, Object>> original,
+                                                              List<Map<String, Object>> modified,
+                                                              Set<String> columns) {
+        ModificationStats stats = new ModificationStats();
+        if (modified == null) return stats;
+        int maxRows = Math.min(original.size(), modified.size());
+        for (int r = 0; r < maxRows; r++) {
+            Map<String, Object> origRow = original.get(r);
+            Map<String, Object> newRow = modified.get(r);
+            if (newRow == null) continue;
+            boolean dirty = false;
+            for (String col : columns) {
+                if (!Objects.equals(origRow.get(col), newRow.get(col))) {
+                    stats.cellsByColumn.merge(col, 1, Integer::sum);
+                    dirty = true;
+                }
+            }
+            if (dirty) stats.modifiedRows++;
+        }
+        return stats;
     }
 
     // ==================== 内部方法 ====================
@@ -935,19 +1244,21 @@ public class Watermarker {
     }
 
     /**
-     * 扫描表中所有可嵌入 bit-level 水印的单元格。
-     * 如果 types 为 null，扫描所有 bit-level 策略支持的单元格。
+     * 扫描表中所有可嵌入 bit-level 水印的单元格（保持 行外列内 的既有遍历顺序）。
+     * 每列按 {@code columnTypes} 中该列的白名单路由；白名单为 null 表示该列不限。
      */
     private List<CellRef> scanCellsForBit(List<Map<String, Object>> table,
-                                           List<String> columns,
-                                           List<WatermarkType> types) {
+                                           LinkedHashMap<String, List<WatermarkType>> columnTypes) {
         List<CellRef> result = new ArrayList<>();
+        List<Map.Entry<String, List<WatermarkType>>> cols = new ArrayList<>(columnTypes.entrySet());
         for (int r = 0; r < table.size(); r++) {
             Map<String, Object> row = table.get(r);
-            for (int c = 0; c < columns.size(); c++) {
-                Object value = row.get(columns.get(c));
+            for (int c = 0; c < cols.size(); c++) {
+                String col = cols.get(c).getKey();
+                List<WatermarkType> types = cols.get(c).getValue();
+                Object value = row.get(col);
                 if (value != null && findBitStrategy(value, types) != null)
-                    result.add(new CellRef(r, c, columns.get(c), value));
+                    result.add(new CellRef(r, c, col, value, types));
             }
         }
         return result;
@@ -1225,9 +1536,12 @@ public class Watermarker {
         final int row, colIndex;
         final String column;
         final Object value;
-        CellRef(int row, int colIndex, String column, Object value) {
+        /** 该单元格所属列的策略白名单（null = 不限） */
+        final List<WatermarkType> columnTypes;
+        CellRef(int row, int colIndex, String column, Object value, List<WatermarkType> columnTypes) {
             this.row = row; this.colIndex = colIndex;
             this.column = column; this.value = value;
+            this.columnTypes = columnTypes;
         }
     }
 }
