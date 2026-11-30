@@ -7,6 +7,7 @@ import io.github.nameof.watermark.io.TableData;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -25,9 +26,9 @@ import java.util.Set;
  *   <li>每种 {@link WatermarkType} 的单元使用数（{@link #getStrategyUsage()}）</li>
  * </ul>
  *
- * <p>本对象不持有修改后的 {@code TableData}——调用方在调用
- * {@code DatabaseWatermarker.embed(...)} 后，其输入 {@code TableData}（或每块
- * {@code TableData}）已被原地修改，可直接走调用方自己的写回逻辑（UPDATE / 文件重写等）。
+ * <p>本对象不持有跨块合并的 {@code TableData}——core 嵌入为<b>深拷贝语义</b>：
+ * 输入 {@code TableData} 不会被修改，单块嵌入的修改后数据通过
+ * {@link #getModifiedTable()} 获取（多块聚合时为 {@code null}，需逐块写回）。
  *
  * @author chengpan
  */
@@ -40,6 +41,10 @@ public final class DatabaseEmbedResult {
     private final EnumMap<WatermarkType, Integer> strategyUsage;
     /** 水印修改后的 {@link TableData}；多块聚合时为 {@code null}（无法表示合并表）*/
     private final TableData modifiedTable;
+    /** 每列实际被修改的单元格数（跨块按列求和；不可变） */
+    private final Map<String, Integer> cellsModifiedByColumn;
+    /** 实际被修改的行数（≥1 列被改的行，跨块求和；失败块为 0） */
+    private final int modifiedRowCount;
 
     DatabaseEmbedResult(int chunksProcessed,
                         int rowsModified,
@@ -47,11 +52,27 @@ public final class DatabaseEmbedResult {
                         List<String> involvedColumns,
                         EnumMap<WatermarkType, Integer> strategyUsage,
                         TableData modifiedTable) {
+        this(chunksProcessed, rowsModified, cellsModified, involvedColumns, strategyUsage,
+                Collections.<String, Integer>emptyMap(), 0, modifiedTable);
+    }
+
+    DatabaseEmbedResult(int chunksProcessed,
+                        int rowsModified,
+                        int cellsModified,
+                        List<String> involvedColumns,
+                        EnumMap<WatermarkType, Integer> strategyUsage,
+                        Map<String, Integer> cellsModifiedByColumn,
+                        int modifiedRowCount,
+                        TableData modifiedTable) {
         this.chunksProcessed = chunksProcessed;
         this.rowsModified = rowsModified;
         this.cellsModified = cellsModified;
         this.involvedColumns = Collections.unmodifiableList(new ArrayList<>(involvedColumns));
         this.strategyUsage = copyStrategyMap(strategyUsage);
+        this.cellsModifiedByColumn = cellsModifiedByColumn == null
+                ? Collections.<String, Integer>emptyMap()
+                : Collections.unmodifiableMap(new LinkedHashMap<>(cellsModifiedByColumn));
+        this.modifiedRowCount = Math.max(0, modifiedRowCount);
         this.modifiedTable = modifiedTable;
     }
 
@@ -107,6 +128,22 @@ public final class DatabaseEmbedResult {
     }
 
     /**
+     * 每列实际被修改的单元格数（不可变视图，跨块按列求和）。
+     * <p>用于把写回范围缩小到实际被修改的列（例如 UPDATE 只 SET 这些列）。</p>
+     */
+    public Map<String, Integer> getCellsModifiedByColumn() {
+        return cellsModifiedByColumn;
+    }
+
+    /**
+     * 实际被修改的行数（≥1 列被改的行，跨块求和）。
+     * <p>区别于 {@link #getRowsModified()}（处理过的行数，含未修改行）。</p>
+     */
+    public int getModifiedRowCount() {
+        return modifiedRowCount;
+    }
+
+    /**
      * 聚合多次单块嵌入的结果。
      *
      * <p>聚合规则：
@@ -137,6 +174,8 @@ public final class DatabaseEmbedResult {
         int cells = 0;
         Set<String> cols = new LinkedHashSet<>();
         EnumMap<WatermarkType, Integer> usage = new EnumMap<>(WatermarkType.class);
+        Map<String, Integer> byColumn = new LinkedHashMap<>();
+        int modifiedRows = 0;
 
         for (DatabaseEmbedResult p : partials) {
             Objects.requireNonNull(p, "partial contains null");
@@ -145,9 +184,14 @@ public final class DatabaseEmbedResult {
             cells += p.cellsModified;
             cols.addAll(p.involvedColumns);
             mergeStrategyMap(usage, p.strategyUsage);
+            for (Map.Entry<String, Integer> e : p.cellsModifiedByColumn.entrySet()) {
+                byColumn.merge(e.getKey(), e.getValue(), Integer::sum);
+            }
+            modifiedRows += p.modifiedRowCount;
         }
 
-        return new DatabaseEmbedResult(chunks, rows, cells, new ArrayList<>(cols), usage, null);
+        return new DatabaseEmbedResult(chunks, rows, cells, new ArrayList<>(cols), usage,
+                byColumn, modifiedRows, null);
     }
 
     /**
@@ -166,6 +210,24 @@ public final class DatabaseEmbedResult {
                                         int rowsInChunk,
                                         int cellsModified,
                                         TableData modifiedTable) {
+        return fromCore(core, rowsInChunk, cellsModified,
+                Collections.<String, Integer>emptyMap(), 0, modifiedTable);
+    }
+
+    /**
+     * 从 core 层 {@link WatermarkResult} 构造单块结果（含按列修改统计）。
+     * 仅包内可见，供 {@link DatabaseWatermarker} 调用。
+     *
+     * @param cellsModifiedByColumn core 层统计的每列修改数；空表示未统计
+     * @param modifiedRowCount      core 层统计的实际修改行数；&lt;0 表示未统计（归一化为 0）
+     * @param modifiedTable         水印后的 TableData（用于写回），{@code null} 表示失败
+     */
+    static DatabaseEmbedResult fromCore(WatermarkResult<List<Map<String, Object>>> core,
+                                        int rowsInChunk,
+                                        int cellsModified,
+                                        Map<String, Integer> cellsModifiedByColumn,
+                                        int modifiedRowCount,
+                                        TableData modifiedTable) {
         EnumMap<WatermarkType, Integer> usage = new EnumMap<>(WatermarkType.class);
         WatermarkType type = core.getWatermarkType();
         int coreCells = core.getTotalCells();
@@ -176,12 +238,19 @@ public final class DatabaseEmbedResult {
             usage.put(type, effectiveCells);
         }
         List<String> cols = core.getWatermarkedColumns();
+        // 若调用方未传按列统计，回退用 core 的按列统计
+        Map<String, Integer> effectiveByColumn =
+                (cellsModifiedByColumn == null || cellsModifiedByColumn.isEmpty())
+                        ? core.getModifiedCellsByColumn() : cellsModifiedByColumn;
+        int effectiveRows = modifiedRowCount >= 0 ? modifiedRowCount : core.getModifiedRowCount();
         return new DatabaseEmbedResult(
             1,
             rowsInChunk,
             effectiveCells,
             cols != null ? cols : Collections.<String>emptyList(),
             usage,
+            effectiveByColumn,
+            effectiveRows,
             modifiedTable
         );
     }
@@ -207,6 +276,8 @@ public final class DatabaseEmbedResult {
             ", cells=" + cellsModified +
             ", cols=" + involvedColumns +
             ", strategies=" + strategyUsage +
+            ", cellsByColumn=" + cellsModifiedByColumn +
+            ", modifiedRows=" + modifiedRowCount +
             '}';
     }
 }
