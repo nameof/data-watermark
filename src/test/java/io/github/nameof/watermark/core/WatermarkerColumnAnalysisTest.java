@@ -12,6 +12,7 @@ import java.util.Map;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 /**
  * 列级能力分析回归：{@code analyzeColumns} / {@code countDistinctVoters} /
@@ -121,7 +122,70 @@ public class WatermarkerColumnAnalysisTest {
         assertEquals(1, wm.countDistinctVoters(same, Arrays.asList("a", "b")));
     }
 
-    // ==================== 4. 边界：null 值 / 空列 / 空表 ====================
+    // ==================== 4. per-type 命中格数（内容占比决策依据） ====================
+
+    @Test
+    public void analyzeColumns_reportsPerTypeMatchedCellCounts() throws Exception {
+        Watermarker wm = new Watermarker(new WatermarkConfig(SECRET));
+
+        // 用户场景：remark 列 = 3 个中文备注 + 1 个 ASCII 孤例
+        List<Map<String, Object>> t = new ArrayList<>();
+        String[] remarks = {"备注1", "备注2", "备注3", "abcd"};
+        for (String remark : remarks) {
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("remark", remark);
+            t.add(row);
+        }
+        ColumnAnalysis ca = wm.analyzeColumns(t, Collections.singletonList("remark"), PAYLOAD).get(0);
+
+        // Latin 只命中孤例 "abcd"（≥3 字符且含可替换字母）；中文串不含可替换 ASCII 字母
+        assertEquals(1, ca.getMatchedCells(WatermarkType.BIT_LATIN_HOMOGLYPH));
+        // Chinese 命中全部 4 格（cleaned 长度 ≥2 即可，"abcd" 也满足）
+        assertEquals(4, ca.getMatchedCells(WatermarkType.BIT_CHINESE_ZERO_WIDTH));
+        // 数值串一个都没有
+        assertEquals(0, ca.getMatchedCells(WatermarkType.BIT_NUMERIC_LSB));
+        // 两个 simple 对任意非空字符串恒命中 → 占比恒等于 nonNullCells（参考意义有限）
+        assertEquals(4, ca.getMatchedCells(WatermarkType.SIMPLE_SUFFIX_MARKER));
+        assertEquals(4, ca.getMatchedCells(WatermarkType.SIMPLE_INVISIBLE_PADDING));
+
+        // Map 形态：只含命中过的类型（Numeric 0 命中不入 Map），且不可变
+        assertEquals(4, ca.getMatchedCellsByType().size());
+        try {
+            ca.getMatchedCellsByType().put(WatermarkType.BIT_NUMERIC_LSB, 99);
+            fail("matchedCellsByType 应不可变");
+        } catch (UnsupportedOperationException expected) {
+            // 预期
+        }
+        // 未命中的类型（Map 缺失键）返回 0 而非 null
+        assertEquals(0, ca.getMatchedCells(WatermarkType.BIT_NUMERIC_LSB));
+    }
+
+    @Test
+    public void analyzeColumns_matchedCountsTolerateNullAndSparseColumns() throws Exception {
+        Watermarker wm = new Watermarker(new WatermarkConfig(SECRET));
+
+        // 稀疏列：只统计非 null 格（tag 前 100 行有值，后 500 行 null）
+        ColumnAnalysis sparse = wm.analyzeColumns(table(600, true),
+                Collections.singletonList("tag"), PAYLOAD).get(0);
+        assertEquals(100, sparse.getNonNullCells());
+        assertEquals(100, sparse.getMatchedCells(WatermarkType.BIT_CHINESE_ZERO_WIDTH));
+        assertEquals(100, sparse.getMatchedCells(WatermarkType.SIMPLE_SUFFIX_MARKER));
+
+        // 全 null 列：所有类型 0 计数
+        List<Map<String, Object>> allNull = new ArrayList<>();
+        for (int i = 0; i < 10; i++) {
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("x", null);
+            allNull.add(row);
+        }
+        ColumnAnalysis empty = wm.analyzeColumns(allNull, Collections.singletonList("x"), PAYLOAD).get(0);
+        assertEquals(0, empty.getMatchedCells(WatermarkType.BIT_CHINESE_ZERO_WIDTH));
+        assertEquals(0, empty.getMatchedCells(WatermarkType.SIMPLE_SUFFIX_MARKER));
+        assertTrue(empty.getMatchedCellsByType().isEmpty()
+                || empty.getMatchedCellsByType().values().stream().allMatch(n -> n == 0));
+    }
+
+    // ==================== 5. 边界：null 值 / 空列 / 空表 ====================
 
     @Test
     public void analyzeColumns_toleratesNullValuesAndEmptyInputs() throws Exception {

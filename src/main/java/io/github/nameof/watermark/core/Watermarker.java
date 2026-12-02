@@ -227,6 +227,7 @@ public class Watermarker {
         int minRepetition = config.getMinRepetition();
         for (String col : columns) {
             LinkedHashSet<WatermarkType> types = new LinkedHashSet<>();
+            Map<WatermarkType, Integer> matched = new EnumMap<>(WatermarkType.class);
             int nonNullCells = 0;
             Set<String> keys = new HashSet<>();
             for (Map<String, Object> row : table) {
@@ -235,13 +236,19 @@ public class Watermarker {
                 nonNullCells++;
                 keys.add(stableKey(value));
                 for (BitCarrierStrategy s : bitStrategies) {
-                    if (s.canWatermark(value)) types.add(s.type());
+                    if (s.canWatermark(value)) {
+                        types.add(s.type());
+                        matched.merge(s.type(), 1, Integer::sum);
+                    }
                 }
                 for (SimpleWatermarkStrategy s : simpleStrategies) {
-                    if (s.canWatermark(value)) types.add(s.type());
+                    if (s.canWatermark(value)) {
+                        types.add(s.type());
+                        matched.merge(s.type(), 1, Integer::sum);
+                    }
                 }
             }
-            result.add(new ColumnAnalysis(col, types, nonNullCells, keys.size(), minRepetition));
+            result.add(new ColumnAnalysis(col, types, matched, nonNullCells, keys.size(), minRepetition));
         }
         return result;
     }
