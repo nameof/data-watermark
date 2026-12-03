@@ -26,7 +26,7 @@ import static org.junit.Assert.fail;
  * <p>覆盖：
  * <ul>
  *   <li>单块 embed/extract 往返（in-memory TableData）</li>
- *   <li>多块分片嵌入 / 跨块聚合</li>
+ *   <li>多块流式嵌入（回调版 {@code embed(source, payload, plan, callback)}）/ 跨块聚合</li>
  *   <li>extract 多数投票语义</li>
  *   <li>canWatermark 返回策略集合</li>
  *   <li>空表 → 零计数结果，不抛异常</li>
@@ -147,7 +147,7 @@ public class DatabaseWatermarkerTest {
     }
 
     // ----------------------------------------------------------
-    // 全表 API（多块 ChunkSource）
+    // 流式 API（多块 ChunkSource）
     // ----------------------------------------------------------
 
     @Test
@@ -160,13 +160,21 @@ public class DatabaseWatermarkerTest {
             sampleStringTable(3)
         );
         InMemoryChunkSource source = new InMemoryChunkSource(chunks);
+        List<TableData> writtenBack = new ArrayList<>();
 
-        DatabaseEmbedResult total = wm.embed(source, PAYLOAD, SIMPLE_STRATEGIES);
+        DatabaseEmbedResult total = wm.embed(source, PAYLOAD, simplePlan(), (modified, batch) -> {
+            // 回调即「写回点」：每块都拿到可写回的数据
+            writtenBack.add(modified);
+        });
 
         assertEquals(3, total.getChunksProcessed());
         assertEquals(13, total.getRowsModified());
         assertTrue("cells modified should aggregate > 0, got " + total.getCellsModified(),
             total.getCellsModified() > 0);
+        assertEquals("每块成功回调一次", 3, writtenBack.size());
+        int rowsWritten = 0;
+        for (TableData t : writtenBack) rowsWritten += t.getRowCount();
+        assertEquals("回调交出的行数应等于全部行", 13, rowsWritten);
     }
 
     @Test
@@ -235,11 +243,14 @@ public class DatabaseWatermarkerTest {
     public void multiChunk_emptySource_returnsZeroResult() throws Exception {
         DatabaseWatermarker wm = new DatabaseWatermarker(CONFIG);
         InMemoryChunkSource source = new InMemoryChunkSource(Collections.<TableData>emptyList());
+        AtomicInteger callbacks = new AtomicInteger();
 
-        DatabaseEmbedResult embedResult = wm.embed(source, PAYLOAD, SIMPLE_STRATEGIES);
+        DatabaseEmbedResult embedResult =
+            wm.embed(source, PAYLOAD, simplePlan(), (modified, batch) -> callbacks.incrementAndGet());
 
         assertEquals(0, embedResult.getChunksProcessed());
         assertEquals(0, embedResult.getRowsModified());
+        assertEquals("空源不应触发回调", 0, callbacks.get());
     }
 
     // ----------------------------------------------------------
@@ -252,7 +263,7 @@ public class DatabaseWatermarkerTest {
             Collections.singletonList(sampleStringTable(2)));
         assertFalse(source.closed);
 
-        new DatabaseWatermarker(CONFIG).embed(source, PAYLOAD, SIMPLE_STRATEGIES);
+        new DatabaseWatermarker(CONFIG).embed(source, PAYLOAD, simplePlan(), (modified, batch) -> { });
 
         assertTrue("close() should be called after embed", source.closed);
     }
@@ -261,7 +272,7 @@ public class DatabaseWatermarkerTest {
     public void chunkSource_closeCalledOnException() {
         ThrowingChunkSource source = new ThrowingChunkSource();
         try {
-            new DatabaseWatermarker(CONFIG).embed(source, PAYLOAD, SIMPLE_STRATEGIES);
+            new DatabaseWatermarker(CONFIG).embed(source, PAYLOAD, simplePlan(), (modified, batch) -> { });
             fail("expected exception");
         } catch (Exception expected) {
             // 异常路径也必须 close
@@ -305,6 +316,19 @@ public class DatabaseWatermarkerTest {
      * 构造一个有可水印字符串数据的表（用于 SIMPLE_INVISIBLE_PADDING 策略）。
      * 每行 name/city 字段填入有重复因子的字符串，确保 simple 策略可承载载荷。
      */
+    /**
+     * 与 {@link #sampleStringTable(int)} 配套的显式列计划：name/city 两列都用 simple 策略。
+     *
+     * <p>用显式计划而非 {@code ColumnPlan.auto()}，是为了让分块测试与策略自动选择解耦
+     * （数据量小时 auto 会因 bit 容量不足降级 simple，断言口径会随数据变化）。
+     */
+    private static ColumnPlan simplePlan() {
+        Map<String, List<WatermarkType>> plan = new LinkedHashMap<>();
+        plan.put("name", SIMPLE_STRATEGIES);
+        plan.put("city", SIMPLE_STRATEGIES);
+        return ColumnPlan.of(plan);
+    }
+
     private static TableData sampleStringTable(int rowCount) {
         List<String> cols = Arrays.asList("name", "city");
         List<Map<String, Object>> rows = new ArrayList<>();

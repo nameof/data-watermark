@@ -21,7 +21,9 @@ import java.util.Set;
  * <h2>职责</h2>
  * <ul>
  *   <li><b>单块 API</b>：把单块 {@link TableData} 委托给核心，记录本次统计</li>
- *   <li><b>全表 API</b>：按 {@link ChunkSource} 顺序读取多块，循环嵌入/提取，跨块聚合</li>
+ *   <li><b>流式 API</b>：{@link WatermarkSession} 逐批喂入、逐批取回可写回的数据；
+ *       回调版 {@code embed(source, payload, plan, callback)} 是它的语法糖</li>
+ *   <li><b>提取 API</b>：按 {@link ChunkSource} 顺序读取多块，跨块多数投票</li>
  *   <li><b>写回</b>：<b>不负责</b>。core 嵌入为<b>深拷贝语义</b>（输入数据不会被修改），
  *       单块结果通过 {@link DatabaseEmbedResult#getModifiedTable()} 获取修改后的数据，
  *       写回由调用方自行负责（UPDATE / 文件重写 / 不写回等）</li>
@@ -39,11 +41,14 @@ import java.util.Set;
  * TableData modified = result.getModifiedTable(); // 深拷贝语义：用返回值写回，输入未被修改
  * // 调用方自己 UPDATE 回 DB（可用 result.getCellsModifiedByColumn() 缩小 SET 列范围）
  *
- * // 2. 全表嵌入（调用方实现 ChunkSource）
+ * // 2. 大表流式嵌入（内存 O(批大小)：读一块、改一块、写一块）
  * try (ChunkSource src = new MyJdbcChunkSource(conn, "orders", 2000)) {
- *     DatabaseEmbedResult total = wm.embed(src, "my-payload");
- *     log.info("修改 {} 行 / {} 单元", total.getRowsModified(), total.getCellsModified());
+ *     DatabaseEmbedResult total = wm.embed(src, "my-payload", plan, (modified, batch) ->
+ *         writeBack(modified, batch.getCellsModifiedByColumn()));  // 每块立即写回
+ *     log.info("改 {} 行 / {} 单元", total.getModifiedRowCount(), total.getCellsModified());
  * }
+ * // 等价写法：WatermarkSession s = wm.newEmbedSession("my-payload", plan);
+ * //           while (src.hasNext()) { ... s.feed(src.nextChunk()); ... } s.finish();
  *
  * // 3. 全表提取（多数投票）
  * try (ChunkSource src = new MyJdbcChunkSource(conn, "orders", 2000)) {
@@ -291,55 +296,101 @@ public final class DatabaseWatermarker {
     }
 
     // ============================================================
-    // 全表 API（按 ChunkSource 分块循环 + 跨块聚合）
+    // 流式 API（WatermarkSession + 回调版 ChunkSource）
     // ============================================================
 
     /**
-     * 对 {@link ChunkSource} 提供的全部数据块顺序进行水印嵌入，自动选择策略。
+     * 新建流式嵌入会话，按整批自动决策（等价于 {@code ColumnPlan.auto()}）。
      *
-     * <p>每块独立嵌入相同 {@code payload}。core 嵌入为<b>深拷贝语义</b>（输入块不会被修改），
-     * 且聚合结果的 {@code modifiedTable} 为 null —— <b>本 API 拿不到修改后的数据</b>，
-     * 需要逐块写回的调用方请使用回调版
-     * {@code embed(source, payload, strategies, callback)}（方案二规划中）或自行循环单块 embed。
+     * <p>会话逐批嵌入、逐批返回可写回的数据，内存 O(批大小)；
+     * 语义是「逐批独立嵌入」，与「全表一次性 embed」不等价（详见 {@link WatermarkSession}）。
      *
-     * <p>{@link ChunkSource#close()} 在本方法返回前被调用（无论成功还是异常）。
-     * 建议调用方用 try-with-resources 包住 ChunkSource 以保证异常路径也能清理。
-     *
-     * @param source  数据源，按块顺序提供数据
-     * @param payload 水印载荷字符串
-     * @return 跨块聚合后的统计结果
-     * @throws Exception 透传 {@link ChunkSource#hasNext()} / {@link ChunkSource#nextChunk()} 抛出的异常
+     * @param payload 水印载荷
+     * @return 新建会话；一张表一个会话
      */
-    public DatabaseEmbedResult embed(ChunkSource source, String payload) throws Exception {
-        return embed(source, payload, null);
+    public WatermarkSession newEmbedSession(String payload) {
+        return newEmbedSession(payload, ColumnPlan.auto());
     }
 
     /**
-     * 对 {@link ChunkSource} 提供的全部数据块顺序进行水印嵌入，使用指定策略。
+     * 新建流式嵌入会话，使用指定列计划。
      *
-     * <p>{@code strategies} 为 {@code null} 或空列表时等同于自动选择。
+     * @param payload 水印载荷
+     * @param plan    列计划；{@code null} 等同于 {@link ColumnPlan#auto()}
+     * @return 新建会话；一张表一个会话
+     */
+    public WatermarkSession newEmbedSession(String payload, ColumnPlan plan) {
+        Objects.requireNonNull(payload, "payload");
+        return new WatermarkSession(this, payload, plan);
+    }
+
+    /**
+     * 对 {@link ChunkSource} 的全部数据块流式嵌入（自动列决策），每块成功后回调写回。
+     *
+     * <p>等价于：
+     * <pre>{@code
+     * WatermarkSession s = wm.newEmbedSession(payload);
+     * while (source.hasNext()) {
+     *     DatabaseEmbedResult r = s.feed(source.nextChunk());
+     *     if (r.getModifiedTable() != null) callback.onChunkEmbedded(r.getModifiedTable(), r);
+     * }
+     * s.finish();
+     * }</pre>
+     *
+     * @param source   数据源，按块顺序提供数据；方法返回前必定 {@code close()}
+     * @param payload  水印载荷
+     * @param callback 每块成功后回调（失败块不回调），非 {@code null}；
+     *                 抛异常将中断循环并向调用方传播
+     * @return 成功批的跨块聚合统计（{@code modifiedTable} 恒为 {@code null}，数据已逐块交出）
+     * @throws Exception {@code ChunkSource} 或 {@code callback} 抛出的异常
      */
     public DatabaseEmbedResult embed(ChunkSource source, String payload,
-                                     List<WatermarkType> strategies) throws Exception {
+                                     ChunkEmbedCallback callback) throws Exception {
+        return embed(source, payload, null, callback);
+    }
+
+    /**
+     * 对 {@link ChunkSource} 的全部数据块流式嵌入，使用指定列计划，每块成功后回调写回。
+     *
+     * <p>每块独立嵌入完整载荷与头部；失败块（无可用单元格 / 容量不足）不回调、不计入聚合，
+     * 可在 {@link WatermarkSession#getFailedBatches()} 的口径下自行排查——如需失败明细，
+     * 直接用 {@link #newEmbedSession(String, ColumnPlan)} + {@link WatermarkSession#feed} 逐批判断
+     * {@code getModifiedTable() == null}。
+     *
+     * <p>{@link ChunkSource#close()} 在本方法返回前被调用（无论成功还是异常）；
+     * 关源异常不掩盖主异常，仅在尚未读到任何块时上抛。
+     *
+     * @param source   数据源
+     * @param payload  水印载荷
+     * @param plan     列计划；{@code null} 等同于 {@link ColumnPlan#auto()}
+     * @param callback 每块成功后的写回回调，非 {@code null}
+     * @return 成功批的跨块聚合统计
+     * @throws Exception {@code ChunkSource} 或 {@code callback} 抛出的异常
+     */
+    public DatabaseEmbedResult embed(ChunkSource source, String payload, ColumnPlan plan,
+                                     ChunkEmbedCallback callback) throws Exception {
         Objects.requireNonNull(source, "source");
         Objects.requireNonNull(payload, "payload");
+        Objects.requireNonNull(callback, "callback");
 
-        List<DatabaseEmbedResult> partials = new ArrayList<>();
+        WatermarkSession session = newEmbedSession(payload, plan);
         try {
             while (source.hasNext()) {
-                TableData chunk = source.nextChunk();
-                partials.add(embed(chunk, payload, strategies));
+                DatabaseEmbedResult batch = session.feed(source.nextChunk());
+                TableData modified = batch.getModifiedTable();
+                if (modified != null) {
+                    callback.onChunkEmbedded(modified, batch);
+                }
             }
         } finally {
             try {
                 source.close();
             } catch (Exception closeEx) {
-                // 关闭异常不掩盖主异常；调用方通过外层 try 可观察到 closeEx
-                // 若 partials 非空说明中途出了异常，这里静默吞掉 close 异常
-                if (partials.isEmpty()) throw closeEx;
+                // 关闭异常不掩盖主异常：已读到数据说明中途可能已抛异常，静默吞掉 close 异常
+                if (session.getBatchesFed() == 0) throw closeEx;
             }
         }
-        return aggregateEmbed(partials);
+        return session.finish();
     }
 
     /**
@@ -382,7 +433,8 @@ public final class DatabaseWatermarker {
     }
 
     /**
-     * 聚合多次单块嵌入的结果（手动分块场景下调用方自己循环时使用）。
+     * 聚合多次单块嵌入的结果（{@link WatermarkSession#finish()} 内部即用它；
+     * 调用方自己管理分批循环时也可直接调用）。
      * 直接委托给 {@link DatabaseEmbedResult#aggregate(List)}。
      */
     public static DatabaseEmbedResult aggregateEmbed(List<DatabaseEmbedResult> partials) {
@@ -429,7 +481,7 @@ public final class DatabaseWatermarker {
     }
 
     /**
-     * 包内访问：暴露核心实例，供全表 API 使用。
+     * 包内访问：暴露核心实例，供流式/提取 API 使用。
      */
     Watermarker getCore() {
         return core;

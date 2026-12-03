@@ -121,6 +121,10 @@ public final class DatabaseEmbedResult {
      * {@link DatabaseWatermarker#embed(TableData, String)} 返回时非空。
      * 由 {@link #aggregate(List)} 聚合得到时为 {@code null}（无法表示合并的多块表）。
      *
+     * <p><b>非 {@code null} 也是「本批嵌入成功」的唯一判据</b>：单块嵌入失败（无可用单元格 /
+     * 容量不足 / 载荷超长）时本字段为 {@code null}，且不抛异常。
+     * {@link WatermarkSession#feed} 正是据此区分成功批与失败批。
+     *
      * @return 修改后的 TableData，或 {@code null}
      */
     public TableData getModifiedTable() {

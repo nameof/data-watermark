@@ -3,6 +3,7 @@ package io.github.nameof.watermark.it;
 import io.github.nameof.watermark.core.WatermarkConfig;
 import io.github.nameof.watermark.core.WatermarkType;
 import io.github.nameof.watermark.database.ChunkSource;
+import io.github.nameof.watermark.database.ColumnPlan;
 import io.github.nameof.watermark.database.DatabaseEmbedResult;
 import io.github.nameof.watermark.database.DatabaseExtractResult;
 import io.github.nameof.watermark.database.DatabaseWatermarker;
@@ -29,6 +30,7 @@ import java.util.Map;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 /**
@@ -159,51 +161,36 @@ public class MySqlWatermarkIntegrationTest {
     // ============================================================
 
     /**
-     * 端到端：embed → 写回 DB → 关闭连接 → 重连 → 重读 → extract → 验证 payload 一致。
+     * 端到端：流式 embed（回调逐块写回 DB）→ 关闭连接 → 重连 → 重读 → extract → 判定载荷一致。
      *
-     * <p>这是验证"功能实际生效"的核心场景——跨连接持久化必须保持水印可提取。
+     * <p>这是验证"功能实际生效"的核心场景——跨连接持久化必须保持水印可提取，
+     * 同时验证回调版 API 的每块数据确实写回了库（UPDATE 影响行数与块行数逐一比对）。
      */
     @Test
     public void embed_thenWriteBack_thenReExtractFromMySql_roundTripsPayload() throws Exception {
         WatermarkConfig config = new WatermarkConfig(SECRET);
         DatabaseWatermarker wm = new DatabaseWatermarker(config);
 
-        // ---- 阶段 1：嵌入 + 写回（按块循环，每块立刻写回 DB）----
-        int chunksProcessed = 0;
-        int rowsModified = 0;
-        int cellsModified = 0;
-        List<String> involvedColumns = null;
-
-        try (ChunkSource source = new JdbcChunkSource(conn, TABLE, CHUNK_SIZE)) {
-            while (source.hasNext()) {
-                TableData chunk = filterColumns(source.nextChunk(), EMBEDDABLE_COLUMNS);
-                if (chunk.getRowCount() == 0) break;
-
-                DatabaseEmbedResult embedResult = wm.embed(chunk, PAYLOAD, SIMPLE_STRATEGIES);
-                assertTrue("嵌入必须成功: " + embedResult,
-                    embedResult.getCellsModified() > 0);
-                assertNotNull("embed 必须返回 modifiedTable 以便写回",
-                    embedResult.getModifiedTable());
+        // ---- 阶段 1：流式嵌入 + 每块立即写回（回调版 API）----
+        // 注意：embed 负责 close，故不套 try-with-resources
+        ChunkSource embedSource = new FilteringChunkSource(
+            new JdbcChunkSource(conn, TABLE, CHUNK_SIZE), EMBEDDABLE_COLUMNS);
+        DatabaseEmbedResult total = wm.embed(embedSource, PAYLOAD, embeddablePlan(),
+            (modified, batch) -> {
+                assertNotNull("回调必须拿到 modifiedTable", modified);
+                assertTrue("嵌入必须修改了单元格: " + batch, batch.getCellsModified() > 0);
 
                 int affected = TableUpdater.updateById(
-                    conn, TABLE, PK,
-                    embedResult.getModifiedTable().getRows(),
-                    embedResult.getInvolvedColumns());
+                    conn, TABLE, PK, modified.getRows(), batch.getInvolvedColumns());
                 assertEquals("每行 UPDATE 应恰好影响 1 行",
-                    embedResult.getModifiedTable().getRowCount(), affected);
+                    modified.getRowCount(), affected);
+            });
 
-                chunksProcessed += embedResult.getChunksProcessed();
-                rowsModified += embedResult.getRowsModified();
-                cellsModified += embedResult.getCellsModified();
-                involvedColumns = embedResult.getInvolvedColumns();
-            }
-        }
-
-        assertEquals("整表应被分 3 块处理", 3, chunksProcessed);
-        assertEquals("全部行应被修改", snapshot.size(), rowsModified);
-        assertTrue("应修改了若干单元", cellsModified > 0);
-        assertNotNull("应记录水印涉及列", involvedColumns);
-        assertFalse("水印涉及列不应为空", involvedColumns.isEmpty());
+        assertEquals("整表应被分 3 块处理", 3, total.getChunksProcessed());
+        assertEquals("全部行应被修改", snapshot.size(), total.getRowsModified());
+        assertTrue("应修改了若干单元", total.getCellsModified() > 0);
+        assertFalse("水印涉及列不应为空", total.getInvolvedColumns().isEmpty());
+        assertNull("聚合结果不含合并表（数据已逐块写回）", total.getModifiedTable());
 
         // ---- 阶段 2：关闭连接，重新打开模拟"另一进程/重启后"读取 ----
         conn.close();
@@ -226,9 +213,9 @@ public class MySqlWatermarkIntegrationTest {
     }
 
     /**
-     * 多 chunk 聚合正确性：用 {@link DatabaseWatermarker#aggregateEmbed} 和
-     * {@link DatabaseWatermarker#aggregateExtract} 聚合多次单块调用的结果，
-     * 与全表 API 行为一致（统计字段求和正确，载荷多数投票）。
+     * 多 chunk 聚合正确性：手工逐块嵌入 + {@link DatabaseWatermarker#aggregateEmbed}
+     * 与 {@link DatabaseWatermarker#aggregateExtract} 的统计求和/多数投票口径
+     * （{@code WatermarkSession.finish()} 内部即走同一聚合）。
      */
     @Test
     public void multiChunk_aggregatesRowAndCellCountsCorrectly() throws Exception {
@@ -433,5 +420,59 @@ public class MySqlWatermarkIntegrationTest {
             filtered.add(sub);
         }
         return new TableData(src.getTableName(), keepColumns, filtered);
+    }
+
+    /**
+     * 显式列计划：可嵌列（除主键外）统一用 {@link #SIMPLE_STRATEGIES}。
+     *
+     * <p>流式 API 只接受 {@link ColumnPlan}（不再支持全局策略白名单），
+     * 因此把白名单逐列展开；主键 {@code id} 不参与嵌入，保持原值供 UPDATE 定位。
+     */
+    private static ColumnPlan embeddablePlan() {
+        Map<String, List<WatermarkType>> plan = new LinkedHashMap<>();
+        for (String col : EMBEDDABLE_COLUMNS) {
+            if (PK.equals(col)) continue;
+            plan.put(col, SIMPLE_STRATEGIES);
+        }
+        return ColumnPlan.of(plan);
+    }
+
+    /**
+     * 在 {@link ChunkSource} 之上做列投影的装饰器：
+     * 让流式 API 直接消费 JDBC 分块，同时过滤掉不可嵌列，避免写回时污染 enum/char/数值列。
+     */
+    private static final class FilteringChunkSource implements ChunkSource {
+        private final ChunkSource delegate;
+        private final List<String> keepColumns;
+        private TableData pending;
+
+        FilteringChunkSource(ChunkSource delegate, List<String> keepColumns) {
+            this.delegate = delegate;
+            this.keepColumns = keepColumns;
+        }
+
+        @Override
+        public boolean hasNext() throws Exception {
+            while (pending == null && delegate.hasNext()) {
+                TableData chunk = delegate.nextChunk();
+                if (chunk != null && chunk.getRowCount() > 0) {
+                    pending = filterColumns(chunk, keepColumns);
+                }
+            }
+            return pending != null;
+        }
+
+        @Override
+        public TableData nextChunk() {
+            if (pending == null) throw new IllegalStateException("no more chunks");
+            TableData r = pending;
+            pending = null;
+            return r;
+        }
+
+        @Override
+        public void close() throws Exception {
+            delegate.close();
+        }
     }
 }
