@@ -75,18 +75,38 @@ public class NumericWatermarkStrategyTest {
     }
 
     /**
-     * 同类收口：普通十进制但数值极大、位数极多时，{@code num * 10^precision} 会超出 long，
-     * {@code Math.round} 随之饱和成 {@code Long.MAX_VALUE}（同样是静默改值）——
-     * 应报告"未嵌入"，而不是写回一个荒唐的常数。
+     * D12 回归：末位微扰必须"真的写得进去"。
+     * <p>{@code 2^53} 之后 double 的整数间距 ≥ 2，±1 会被舍入掉：旧实现下
+     * {@code 9007199254740993}（2^53+1）嵌入 bit1 后仍是 {@code …992}，
+     * 雪花 ID {@code 1500000000000000123} 会先被 {@code doubleValue()} 挪到 {@code …128}——
+     * 既改值又写不进 bit。这类值必须整体拒绝（未嵌入 + 原值不变 + 提取无票）。</p>
      */
     @Test
-    public void testOverflowingScaleIsReportedAsNotEmbedded() {
-        String huge = "123456789012345678901234.56"; // 26 位整数 + 2 位小数 → 放大 100 倍远超 long
-        assertTrue("它本身是合法的普通十进制，应通过 canWatermark", strategy.canWatermark(huge));
-        BitEmbedResult r = strategy.embed(huge, 1, SECRET, 0L);
-        assertFalse("放大后溢出的数值应报告未嵌入", r.isEmbedded());
-        assertEquals("失败时应原样返回", huge, r.getValue());
-        assertEquals("未嵌入的值提取应无票", -1, strategy.extract(huge, SECRET, 0L));
+    public void testValueBeyondDoubleExactIntegerRangeIsRejected() {
+        Object[] values = {
+                9007199254740993L,          // 2^53 + 1
+                -9007199254740993L,
+                1500000000000000123L,       // 雪花 ID 形态
+                "123456789012345678901234.56" // 放大 100 倍后远超 2^53
+        };
+        for (Object v : values) {
+            assertFalse("[" + v + "] 不应被承载", strategy.canWatermark(v));
+            for (int bit = 0; bit <= 1; bit++) {
+                BitEmbedResult r = strategy.embed(v, bit, SECRET, 0L);
+                assertFalse("[" + v + "] 嵌入 bit " + bit + " 应失败", r.isEmbedded());
+                assertEquals("[" + v + "] 必须原样返回", v, r.getValue());
+                assertEquals("[" + v + "] 提取应无票", -1, strategy.extract(v, SECRET, 0L));
+            }
+        }
+
+        // 边界内仍然可用：2^53-1 及其 ±1 都在 double 的连续整数区间里
+        long edge = 9007199254740991L;
+        assertTrue("2^53-1 应可承载", strategy.canWatermark(edge));
+        for (int bit = 0; bit <= 1; bit++) {
+            BitEmbedResult r = strategy.embed(edge, bit, SECRET, 0L);
+            assertTrue("2^53-1 嵌入 bit " + bit + " 应成功", r.isEmbedded());
+            assertEquals("2^53-1 应能取回 bit " + bit, bit, strategy.extract(r.getValue(), SECRET, 0L));
+        }
     }
 
     /**

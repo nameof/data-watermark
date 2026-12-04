@@ -4,7 +4,7 @@
 > 行号基线：2026-11-30 工作区（HEAD `ed5db31` + 列级 API 未提交改动之后）；策略类与 io 层
 > 自 2026-09-28 起未改动，database 层行号按当日复核更新。修复前请以磁盘代码为准。
 
-## 一、策略层缺陷（core/bit + core/simple，共 7 项，已修 2 项 / 未修 5 项）
+## 一、策略层缺陷（core/bit + core/simple，原 7 项 + 修复中新发现 D12，已修 3 项 / 未修 5 项）
 
 ### D1. Numeric：科学计数法文本被静默改数 —— ✅ 已修复（2026-12-04）
 
@@ -27,7 +27,7 @@
     保证"策略是否改这个值"与"稳定键是否按数值量化"永远同口径（否则嵌入/提取会错槽）
   - 顺带把放大溢出防护抽成 `scaleToLong(num, factor)`，`embed` 返回未嵌入、
     `extract` 返回 `-1`——修 D2 时只在 `embed` 做了这层，`extract` 仍会把
-    `Math.round` 饱和后的奇偶性当成一票
+    `Math.round` 饱和后的奇偶性当成一票（该函数的上界在 D12 进一步收紧到 `2^53`）
 - **代价（需知悉）**：`Double 1.0E7`、`BigDecimal("1E3")`、`"007"` 这类值不再被数值策略承载
   （之前要么改值、要么提取出的 bit 是垃圾）。若某列的数值全是科学计数法形态，
   该列容量归零 → 嵌入会以"可嵌入单元格不足"显式失败，而不是悄悄毁数据
@@ -35,8 +35,7 @@
   （字符级改写、肉眼不可见，按字节比较则不同）——这属 D4 的既有问题，与"改数值"性质不同；
   不接受文本策略改写的调用方应显式限定列与策略
 - **回归测试**：`NumericWatermarkStrategyTest`（`testCanWatermarkRejectsNonPlainDecimalNotation` /
-  `testNonPlainDecimalValueIsNeverModified` / `testPlainDecimalWriteBackKeepsNotation` /
-  `testOverflowingScaleIsReportedAsNotEmbedded`）、
+  `testNonPlainDecimalValueIsNeverModified` / `testPlainDecimalWriteBackKeepsNotation`）、
   `WatermarkerValuesApiTest#testCanWatermarkListTreatsExponentTextAsText`；全量 252/252 通过
 
 ### D2. Numeric：NaN / Infinity 可通过 canWatermark，嵌入后值被改坏 —— ✅ 已修复（2026-12-04）
@@ -103,6 +102,27 @@
 - **现象**：插入/截断位置基于 `String.length()`（UTF-16 码元），落在代理对中间会产出
   孤代理项 → 字符损坏
 - **修复方向**：所有按位置操作改用 `codePointAt`/`offsetByCodePoints` 口径
+
+### D12. Numeric：≥ 2^53 的数值"报成功但写不进去"，且先被 double 挪值 —— ✅ 已修复（2026-12-04，修复 D1 时实测发现）
+
+- **位置**：`embed`／`extract` 的 `Math.round(num * factor)` 链路（`toDouble` 之后的全部算术）
+- **现象**（实测）：
+  - `9007199254740993L`（2^53+1）嵌入 bit1 → 输出仍是 `…992`，`extract` 读回 0：
+    **bit 写不进去却报 `isEmbedded=true`**
+  - 雪花 ID `1500000000000000123L` → `doubleValue()` 先落到 `…128`，parity 调整再被舍入掉 →
+    **原 ID 被改成邻近值**，且 bit0/bit1 输出完全相同
+  - 根因：double 在 2^53 之后整数间距 ≥ 2，±1 的扰动不可表示；再往上还会让 `Math.round`
+    饱和成 `Long.MAX_VALUE`
+- **影响**：bigint 主键/雪花 ID 列（常见）会被静默改值，水印则完全写不进去
+- **修复**：`scaleToLong` 的上界由 `Long.MAX_VALUE` 收紧到 `2^53`（`MAX_EXACT_INTEGRAL`），
+  超界返回 `null` → `embed` 未嵌入、`extract` 无票；`canWatermark` 也调用同一判定，
+  保证容量分析不再把这些单元格算作可承载
+- **验证**：表级实测 500 行（`id` 为雪花 ID、`amount` 为 `BigDecimal("12345.67")`、
+  `name` 为中文）→ id 改动 0 行（修复前会整列挪值）、amount 正常扰动到 `12345.66`、
+  `extract` 取回 `WM` 置信度 100%
+- **回归测试**：`NumericWatermarkStrategyTest#testValueBeyondDoubleExactIntegerRangeIsRejected`
+  （含 2^53-1 的正向边界）；全量 252/252 通过
+- **代价**：≥ 2^53 的数值列不再承载水印（该列容量归零，嵌入会显式失败）
 
 ## 二、database / io 层缺陷（共 4 项，均未修）
 

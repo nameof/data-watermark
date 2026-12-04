@@ -37,6 +37,8 @@ import java.util.Locale;
  *   <li>{@link Double#parseDouble} 额外接受的 {@code "0x1p3"}、{@code "1d"}、{@code ".5"}、{@code "5."}</li>
  *   <li>前导零 {@code "007"}、正号 {@code "+5"}、负零 {@code "-0"}、带空白 {@code " 42 "}（写回会丢字符）</li>
  *   <li>{@code NaN}／{@code Infinity}（{@code Math.round} 会把它们压成 {@code 0}／{@code Long.MAX_VALUE}）</li>
+ *   <li>放大后 ≥ {@code 2^53} 的数值（如雪花 ID {@code 1500000000000000123}）：double 的整数间距
+ *       已 ≥ 2，±1 扰动写不进去，等于把值悄悄挪到隔壁</li>
  * </ul>
  * 被拒绝的值由调用方按文本处理（或干脆不嵌入），不会再被本策略改写。
  * </p>
@@ -48,6 +50,12 @@ public class NumericWatermarkStrategy implements BitCarrierStrategy {
      */
     private static final java.util.regex.Pattern PLAIN_DECIMAL =
             java.util.regex.Pattern.compile("-?(?:0(?:\\.[0-9]+)?|[1-9][0-9]*(?:\\.[0-9]+)?)");
+
+    /**
+     * double 能连续精确表示整数的上界 2^53（含）——超过它，相邻整数的间距 ≥ 2，
+     * ±1 的末位微扰在 double 里根本表示不出来。
+     */
+    private static final double MAX_EXACT_INTEGRAL = 9007199254740992.0; // 2^53
 
     @Override
     public WatermarkType type() {
@@ -62,7 +70,13 @@ public class NumericWatermarkStrategy implements BitCarrierStrategy {
         // Number 与字符串走同一口径：写回统一是"按原值的十进制位数重新格式化"，
         // 因此 Integer/Long/Double/BigDecimal 的值形态同样要能无损承载
         // （Double.toString(1.0E7) = "1.0E7" 这类科学计数法就是不能承载的例子）。
-        return isWatermarkableNumericText(value.toString());
+        String text = value.toString();
+        if (!isWatermarkableNumericText(text)) {
+            return false;
+        }
+        // 还要能真的写进去：放大后的整数落在 double 的连续整数区间内，±1 才可区分。
+        // 大整数（雪花 ID 之类）就是这里被挡下的——否则嵌入会悄悄把 ID 挪到隔壁值。
+        return scaleToLong(toDouble(value), Math.pow(10, getPrecision(value))) != null;
     }
 
     /**
@@ -159,15 +173,20 @@ public class NumericWatermarkStrategy implements BitCarrierStrategy {
 
     /**
      * 把数值放大到"最小精度单位"整数域。
-     * <p>放大后若超出 long 可表示范围（位数极多/数值极大），{@link Math#round(double)}
-     * 会饱和成 {@code Long.MAX_VALUE}／{@code Long.MIN_VALUE} —— 此时既不能写入
-     * （会把原值改成荒唐常数），也不能读出（奇偶性是饱和值的，不是原值的）。</p>
+     * <p>放大后的整数必须是<b>可精确表示、且 ±1 可区分</b>的：</p>
+     * <ul>
+     *   <li>超出 {@link #MAX_EXACT_INTEGRAL}（2^53）时，double 的整数间距已 ≥ 2，
+     *       ±1 的扰动会被舍入掉 —— 嵌入会"报成功但值没变（或变成隔壁的另一个值）"，
+     *       提取自然读不到那一位。</li>
+     *   <li>再大还会超出 long，{@link Math#round(double)} 直接饱和成
+     *       {@code Long.MAX_VALUE}／{@code Long.MIN_VALUE}，把原值改成荒唐常数。</li>
+     * </ul>
      *
-     * @return 缩放后的整数；不可信时返回 {@code null}
+     * @return 缩放后的整数；不可信时返回 {@code null}（调用方应视为"不可承载"）
      */
     private static Long scaleToLong(double num, double factor) {
         double scaled = num * factor;
-        if (!Double.isFinite(scaled) || Math.abs(scaled) >= (double) Long.MAX_VALUE) {
+        if (!Double.isFinite(scaled) || Math.abs(scaled) >= MAX_EXACT_INTEGRAL) {
             return null;
         }
         return Math.round(scaled);
