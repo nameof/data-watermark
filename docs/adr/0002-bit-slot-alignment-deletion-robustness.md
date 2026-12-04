@@ -283,6 +283,7 @@ $srcs = Get-ChildItem "E:\workspace\data-watermark\src\main\java" -Recurse -Filt
 
 1. **数值列有效冗余腰斩**：任何"末位承载 1 bit"的数值水印，都无法区分"原值是 10001"与"原值 10000 被改成 10001"（信息论必然），因此相邻整数必然共享位槽。**连续自增数值列（流水号、ID）的有效冗余只有实际行数的一半**，容量规划需按"独立投票者"而非"行数"计算。
 2. **`NumericWatermarkStrategy.canWatermark` 接受 `NaN`/`Infinity`**：`Double.parseDouble("NaN")` 成功 → 被当成可嵌入数值，嵌入后值变成 `"1"` 之类，破坏数据。属于策略层待修项。
+   —— **已于 2026-12-04 修复**（`canWatermark` 增加 `Double.isFinite` 防护，`extract` 对非有限值返回 -1，`embed` 增补放大溢出防护），详见 `docs/plans/2026-11-30-defect-ledger.md` D2。
 3. **零票槽穷举上限 12**：随机删除比例很高（每槽期望票数 < 3）时，空槽可能超过上限 → 提取直接失败（报"CRC32 校验不匹配"）。这是保守设计（宁失败不返回错载荷），但错误信息可更明确。
 
 ---

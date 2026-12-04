@@ -60,6 +60,22 @@ public class WatermarkerValuesApiTest {
         assertTrue("应支持中文零宽字符", types.contains(WatermarkType.BIT_CHINESE_ZERO_WIDTH));
     }
 
+    /**
+     * D2 回归：决策层不得把 NaN / ±Infinity 当成可嵌入值。
+     * <p>它们一旦被派给数值策略，{@code Math.round(NaN)} 会得到 0，
+     * 原值被静默改写成 0/1。策略层已拒绝，这里守住"整表判定"这一层。</p>
+     */
+    @Test
+    public void testCanWatermarkListRejectsNonFiniteNumbers() {
+        List<Object> values = Arrays.asList(
+                Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, Float.NaN);
+        Watermarker watermarker = new Watermarker(new WatermarkConfig(SECRET));
+        Set<WatermarkType> types = watermarker.canWatermark(values);
+        assertFalse("非有限数值不应命中数值策略: " + types,
+                types.contains(WatermarkType.BIT_NUMERIC_LSB));
+        assertTrue("非 String 的非有限值不应被文本策略接管: " + types, types.isEmpty());
+    }
+
     // ==================== embed(List<?>) 基本功能 ====================
 
     @Test

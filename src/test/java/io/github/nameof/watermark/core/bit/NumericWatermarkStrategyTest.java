@@ -37,11 +37,65 @@ public class NumericWatermarkStrategyTest {
         assertTrue("数值字符串可嵌入", strategy.canWatermark("123.45"));
     }
 
+    /**
+     * D2 回归：NaN / ±Infinity 不是可微扰的有限数值，必须挡在 canWatermark 之外。
+     * <p>旧实现只判断 {@code Double.parseDouble} 是否成功，于是它们被当作数值嵌入，
+     * {@code Math.round(NaN) == 0} 把原值改写成 "0"/"1" 之类的常数。</p>
+     */
+    @Test
+    public void testCanWatermarkRejectsNonFinite() {
+        assertFalse("Double.NaN 不可嵌入", strategy.canWatermark(Double.NaN));
+        assertFalse("Float.NaN 不可嵌入", strategy.canWatermark(Float.NaN));
+        assertFalse("+Infinity 不可嵌入", strategy.canWatermark(Double.POSITIVE_INFINITY));
+        assertFalse("-Infinity 不可嵌入", strategy.canWatermark(Double.NEGATIVE_INFINITY));
+        assertFalse("文本 \"NaN\" 不可嵌入", strategy.canWatermark("NaN"));
+        assertFalse("文本 \"Infinity\" 不可嵌入", strategy.canWatermark("Infinity"));
+        assertFalse("文本 \"-Infinity\" 不可嵌入", strategy.canWatermark("-Infinity"));
+        // 有限数值不受影响
+        assertTrue("有限 Double 仍可嵌入", strategy.canWatermark(3.14));
+        assertTrue("Long 仍可嵌入", strategy.canWatermark(0L));
+    }
+
+    /**
+     * D2 回归：非有限值必须"原样返回 + 未嵌入 + 提取无票（-1）"，一个字节都不能改。
+     */
+    @Test
+    public void testNonFiniteValueIsNeverModified() {
+        Object[] values = {Double.NaN, Float.NaN,
+                Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY,
+                "NaN", "Infinity", "-Infinity"};
+        for (Object v : values) {
+            for (int bit = 0; bit <= 1; bit++) {
+                BitEmbedResult r = strategy.embed(v, bit, SECRET, 0L);
+                assertFalse(v + " 嵌入 bit " + bit + " 应失败", r.isEmbedded());
+                assertEquals("失败时必须原样返回: " + v, v, r.getValue());
+                assertEquals(v + " 提取应视为无票", -1, strategy.extract(v, SECRET, 0L));
+            }
+        }
+    }
+
+    /**
+     * 同类收口：有限值 + 极高精度放大后溢出 long 时，{@code Math.round} 会饱和成
+     * {@code Long.MAX_VALUE}（同样是静默改值），应报告未嵌入而非写坏数据。
+     */
+    @Test
+    public void testOverflowingScaleIsReportedAsNotEmbedded() {
+        String huge = "1.7976931348623157E308"; // 精度按小数部分长度算 → 放大 1e21 → 溢出
+        BitEmbedResult r = strategy.embed(huge, 1, SECRET, 0L);
+        assertFalse("放大后溢出的文本数值应报告未嵌入", r.isEmbedded());
+        assertEquals("失败时应原样返回", huge, r.getValue());
+
+        BitEmbedResult rd = strategy.embed(Double.MAX_VALUE, 1, SECRET, 0L);
+        assertFalse("Double.MAX_VALUE 不应被嵌入", rd.isEmbedded());
+        assertEquals("失败时应原样返回", Double.MAX_VALUE, rd.getValue());
+    }
+
     @Test
     public void testEmbedNonNumericFails() {
         BitEmbedResult r = strategy.embed("abc", 1, SECRET, 0L);
         assertFalse("非数值应嵌入失败", r.isEmbedded());
         assertEquals("失败时应返回原值", "abc", r.getValue());
+        assertEquals("非数值提取应视为无票（不得抛异常）", -1, strategy.extract("abc", SECRET, 0L));
     }
 
     @Test

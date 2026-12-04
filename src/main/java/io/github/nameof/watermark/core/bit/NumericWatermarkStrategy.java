@@ -27,6 +27,11 @@ import java.util.Locale;
  * 注意：此策略假设数据在 ETL 过程中保持精度不变。
  * 如果数值被四舍五入到更低的精度，水印可能会丢失。
  * </p>
+ * <p>
+ * <b>只接受有限数值</b>：{@code NaN}／{@code Infinity}（含可被 {@link Double#parseDouble}
+ * 接受的同名文本）不是可微扰的数值——{@code Math.round} 会把它们压成 {@code 0} 或
+ * {@code Long.MAX_VALUE}，嵌入即改写原值，故 {@link #canWatermark(Object)} 一律拒绝。
+ * </p>
  */
 public class NumericWatermarkStrategy implements BitCarrierStrategy {
 
@@ -41,11 +46,31 @@ public class NumericWatermarkStrategy implements BitCarrierStrategy {
             return false;
         }
         if (value instanceof Number) {
-            return true;
+            // 包装类同样可能装着 NaN / ±Infinity（Double、Float、BigDecimal 超出 double 范围等）
+            return Double.isFinite(((Number) value).doubleValue());
+        }
+        return isFiniteNumericText(value.toString());
+    }
+
+    /**
+     * 判断文本能否被本策略当作数值安全处理（可解析且为有限值）。
+     * <p>
+     * 语义与 {@link #canWatermark(Object)} 的文本分支完全一致，供
+     * {@code Watermarker} 计算稳定键时复用同一口径——否则会出现
+     * 「策略把它当文本没改、稳定键却按数值量化」的错配。
+     * </p>
+     * <p>
+     * 注意 {@link Double#parseDouble} 对 {@code "NaN"}、{@code "Infinity"}、
+     * {@code "0x1p3"}、{@code "1d"} 等都返回成功，这里只放行<b>有限</b>数值；
+     * 其余形态交由调用方按文本处理。
+     * </p>
+     */
+    public static boolean isFiniteNumericText(String text) {
+        if (text == null || text.isEmpty()) {
+            return false;
         }
         try {
-            Double.parseDouble(value.toString());
-            return true;
+            return Double.isFinite(Double.parseDouble(text));
         } catch (NumberFormatException e) {
             return false;
         }
@@ -62,7 +87,15 @@ public class NumericWatermarkStrategy implements BitCarrierStrategy {
 
         // 将数值放大到整数域操作
         double factor = Math.pow(10, precision);
-        long scaled = Math.round(num * factor);
+        double scaledValue = num * factor;
+        // 放大后若超出 long 可表示范围（精度极高的极大值），Math.round 会饱和成
+        // Long.MAX_VALUE / Long.MIN_VALUE —— 等同于悄悄把原值改成一个荒唐的常数。
+        // 这类值改不动，只能如实报告"未嵌入"，绝不写坏数据。
+        if (!Double.isFinite(scaledValue)
+                || Math.abs(scaledValue) >= (double) Long.MAX_VALUE) {
+            return new BitEmbedResult(value, false);
+        }
+        long scaled = Math.round(scaledValue);
 
         // 检查最低位奇偶性
         long absScaled = Math.abs(scaled);
@@ -88,7 +121,9 @@ public class NumericWatermarkStrategy implements BitCarrierStrategy {
 
     @Override
     public int extract(Object value, String secret, long seed) {
-        if (value == null) {
+        // NaN / Infinity / 非数值文本一律视为"无票"（返回 -1）：
+        // 既避免 toDouble 抛异常穿透调用方，也避免 Math.round(NaN)=0 被当成一票 bit 0。
+        if (!canWatermark(value)) {
             return -1;
         }
 

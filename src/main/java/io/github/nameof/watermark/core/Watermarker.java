@@ -1386,18 +1386,13 @@ public class Watermarker {
     }
 
     /**
-     * 判断字符串是否可解析为数值。
-     * <p>口径与 {@link io.github.nameof.watermark.core.bit.NumericWatermarkStrategy#canWatermark(Object)}
-     * 保持一致，避免"策略认它是数值改了末位、而稳定键却按文本算"的错配。</p>
+     * 判断字符串是否可被数值策略当作数值处理。
+     * <p>直接复用 {@link NumericWatermarkStrategy#isFiniteNumericText(String)}，
+     * 避免"策略认它是数值改了末位、而稳定键却按文本算"（或反过来）的错配。
+     * {@code NaN}／{@code Infinity} 这类非有限值两边都按文本处理。</p>
      */
     private boolean looksNumeric(String s) {
-        if (s == null || s.isEmpty()) return false;
-        try {
-            Double.parseDouble(s);
-            return true;
-        } catch (NumberFormatException e) {
-            return false;
-        }
+        return NumericWatermarkStrategy.isFiniteNumericText(s);
     }
 
     /**
@@ -1414,7 +1409,7 @@ public class Watermarker {
             int scale = Math.max(0, bd.scale());
             return bd.movePointRight(scale).toBigInteger().shiftRight(1).toString();
         } catch (NumberFormatException e) {
-            // 极端数值文本（"NaN"/"Infinity" 等能通过 parseDouble 但 BigDecimal 不认）：
+            // 极端数值文本（"0x1p3"、"1d" 等能通过 parseDouble 但 BigDecimal 不认）：
             // 退化为原文本，至少保证嵌入端与提取端算出同一个键
             return text;
         }
