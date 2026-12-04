@@ -1386,13 +1386,14 @@ public class Watermarker {
     }
 
     /**
-     * 判断字符串是否可被数值策略当作数值处理。
-     * <p>直接复用 {@link NumericWatermarkStrategy#isFiniteNumericText(String)}，
-     * 避免"策略认它是数值改了末位、而稳定键却按文本算"（或反过来）的错配。
-     * {@code NaN}／{@code Infinity} 这类非有限值两边都按文本处理。</p>
+     * 判断字符串是否会被数值策略当作数值处理。
+     * <p>直接复用 {@link NumericWatermarkStrategy#isWatermarkableNumericText(String)}，
+     * 避免"策略认它是数值改了末位、而稳定键却按文本算"（或反过来）的错配——
+     * 后者会让嵌入端与提取端算出不同的位槽。科学计数法、前导零、{@code NaN} 等
+     * 数值策略不接的写法，两边都按文本处理。</p>
      */
     private boolean looksNumeric(String s) {
-        return NumericWatermarkStrategy.isFiniteNumericText(s);
+        return NumericWatermarkStrategy.isWatermarkableNumericText(s);
     }
 
     /**
@@ -1409,8 +1410,8 @@ public class Watermarker {
             int scale = Math.max(0, bd.scale());
             return bd.movePointRight(scale).toBigInteger().shiftRight(1).toString();
         } catch (NumberFormatException e) {
-            // 极端数值文本（"0x1p3"、"1d" 等能通过 parseDouble 但 BigDecimal 不认）：
-            // 退化为原文本，至少保证嵌入端与提取端算出同一个键
+            // 走到这里说明上游判定与实际解析不一致（正常不可达：looksNumeric 已把
+            // 口径收窄到普通十进制）。保守退化为原文本，至少两端算出同一个键。
             return text;
         }
     }

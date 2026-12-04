@@ -4,41 +4,62 @@
 > 行号基线：2026-11-30 工作区（HEAD `ed5db31` + 列级 API 未提交改动之后）；策略类与 io 层
 > 自 2026-09-28 起未改动，database 层行号按当日复核更新。修复前请以磁盘代码为准。
 
-## 一、策略层缺陷（core/bit + core/simple，共 7 项，已修 1 项 / 未修 6 项）
+## 一、策略层缺陷（core/bit + core/simple，共 7 项，已修 2 项 / 未修 5 项）
 
-### D1. Numeric：科学计数法文本被静默改数
+### D1. Numeric：科学计数法文本被静默改数 —— ✅ 已修复（2026-12-04）
 
-- **位置**：`NumericWatermarkStrategy.getPrecision`（L117-126，`indexOf('.')` + 小数部分长度）、
-  `preserveType`（L148-153，`String.format("%.Nf")` 回写）
-- **现象**：`"1E3"` 无小数点 → precision=0 → 嵌入扰动后回写成 `"1000"`；`"1.5E2"` → 按
-  `1.5` 两位小数格式化，指数部分丢失
+- **位置**：`NumericWatermarkStrategy.getPrecision`（`indexOf('.')` + 小数部分长度）、
+  `preserveType`（`String.format("%.Nf")` 回写）、`canWatermark`
+- **现象**：`"1E3"` 无小数点 → precision=0 → 扰动后回写成 `"999"/"1001"`；
+  `"1.5E2"` 的小数位数被算成 3（把 `5E2` 当成小数部分）→ 回写成 `"149.999"/"150.001"`
 - **影响**：静默改值（非失败），调用方无感知；对金融/科学数据是正确性缺陷
-- **修复方向**：`getPrecision` 增加 `E/e` 分支与 `BigDecimal` 原值解析；`preserveType`
-  保留科学计数法形态或在 `canWatermark` 层拒绝科学计数法输入
-- **同族**：`Double.parseDouble` 还接受 `"0x1p3"`（十六进制浮点）、`"1d"`/`"1f"`（类型后缀），
-  同样会被 `preserveType` 重写成普通十进制 —— 修 D1 时一并处理
+- **同族**：`Double.parseDouble` 还接受 `"0x1p3"`（十六进制浮点）、`"1d"`/`"1f"`（类型后缀）、
+  `".5"`、`"5."`；以及 `"007"`、`"+5"`、`"-0"`、`" 42 "` —— 写回都会变字符串形态
+- **修复**（选"在 `canWatermark` 层拒绝"路线，而非给 `getPrecision` 加 `E/e` 分支）：
+  - 新增 `public static boolean isWatermarkableNumericText(String)`：只放行**普通十进制**
+    `-?(0|[1-9]\d*)(\.\d+)?`，且 `parseDouble` 结果有限、非负零；
+    `canWatermark` 对 `Number` 与字符串统一走它（`Double.toString(1.0E7)` 就是 `"1.0E7"`，
+    所以数值对象同样要过形态关）
+  - 理由：写回路径是"按原值的小数位数重新格式化"，科学计数法的位数口径无法稳定表达
+    （`"1E3"` 若要保形态就得把 1000 扰动成 2000，`"1.5E2"` 的指数还可能漂移），
+    强行支持等于用更大的改值换形态；拒绝后这些值由调用方按文本承载，数值不被改写
+  - `Watermarker.looksNumeric` 同步改为委托 `isWatermarkableNumericText`，
+    保证"策略是否改这个值"与"稳定键是否按数值量化"永远同口径（否则嵌入/提取会错槽）
+  - 顺带把放大溢出防护抽成 `scaleToLong(num, factor)`，`embed` 返回未嵌入、
+    `extract` 返回 `-1`——修 D2 时只在 `embed` 做了这层，`extract` 仍会把
+    `Math.round` 饱和后的奇偶性当成一票
+- **代价（需知悉）**：`Double 1.0E7`、`BigDecimal("1E3")`、`"007"` 这类值不再被数值策略承载
+  （之前要么改值、要么提取出的 bit 是垃圾）。若某列的数值全是科学计数法形态，
+  该列容量归零 → 嵌入会以"可嵌入单元格不足"显式失败，而不是悄悄毁数据
+- **副作用**：被拒绝的字符串会落到文本策略，Latin 同形字可能把 `"1E3"` 的 `E` 换成西里尔 `Е`
+  （字符级改写、肉眼不可见，按字节比较则不同）——这属 D4 的既有问题，与"改数值"性质不同；
+  不接受文本策略改写的调用方应显式限定列与策略
+- **回归测试**：`NumericWatermarkStrategyTest`（`testCanWatermarkRejectsNonPlainDecimalNotation` /
+  `testNonPlainDecimalValueIsNeverModified` / `testPlainDecimalWriteBackKeepsNotation` /
+  `testOverflowingScaleIsReportedAsNotEmbedded`）、
+  `WatermarkerValuesApiTest#testCanWatermarkListTreatsExponentTextAsText`；全量 252/252 通过
 
 ### D2. Numeric：NaN / Infinity 可通过 canWatermark，嵌入后值被改坏 —— ✅ 已修复（2026-12-04）
 
 - **位置**：`canWatermark`（原 L39-52，仅 `Double.parseDouble` 成功即 true，`Math.round(NaN)=0`）
 - **现象**：`NaN`/`Infinity` 被当作数值嵌入，`toDouble` 转换后值被改写
 - **修复**（`NumericWatermarkStrategy`）：
-  - `canWatermark` 对 `Number` 走 `Double.isFinite(doubleValue())`，对文本走新增的
-    `public static boolean isFiniteNumericText(String)`（同一口径，供 `Watermarker` 复用）；
+  - `canWatermark` 对 `Number` 走 `Double.isFinite(doubleValue())`，对文本走
+    `isWatermarkableNumericText(String)`（同一口径，供 `Watermarker` 复用；该谓词在 D1
+    修复时进一步收窄为"普通十进制"，见上）；
     `NaN`／`±Infinity`／文本 `"NaN"`、`"Infinity"`、`"-Infinity"` 全部返回 false
   - `extract` 改为 `if (!canWatermark(value)) return -1`：非有限值不再经 `Math.round(NaN)=0`
     投出一票假的 bit 0，也顺带让 `extract("abc")` 不再抛 `NumberFormatException`
-  - `embed` 增补同类收口：放大后的 `num * factor` 若溢出 long（精度极高的极大值，
-    如 `Double.MAX_VALUE`／`"1.7976931348623157E308"`），`Math.round` 会饱和成
-    `Long.MAX_VALUE` → 同样返回「未嵌入 + 原值」
-  - `Watermarker.looksNumeric` 改为委托 `isFiniteNumericText`，保持"策略判定 / 稳定键量化"
+  - `embed` 增补同类收口：放大后的 `num * factor` 若溢出 long，`Math.round` 会饱和成
+    `Long.MAX_VALUE` → 返回「未嵌入 + 原值」（该防护在修 D1 时抽成 `scaleToLong`，
+    `extract` 也随之返回 -1，见 D1）
+  - `Watermarker.looksNumeric` 改为委托同一谓词，保持"策略判定 / 稳定键量化"
     口径一致（原实现独立 `parseDouble`，注释声称一致实则已分叉）
 - **回归测试**：`NumericWatermarkStrategyTest`（`testCanWatermarkRejectsNonFinite` /
-  `testNonFiniteValueIsNeverModified` / `testOverflowingScaleIsReportedAsNotEmbedded`）、
+  `testNonFiniteValueIsNeverModified`）、
   `WatermarkerValuesApiTest#testCanWatermarkListRejectsNonFiniteNumbers`；全量 248/248 通过
-- **未覆盖**：`"1E3"`／`"1.5E2"` 这类科学计数法文本仍会被改写（属 D1，未修）；
-  另注：`Double.parseDouble` 还接受 `"0x1p3"`、`"1d"` 等形态，`preserveType` 会把它们
-  格式化成普通十进制——同属 D1 家族，未修
+- **后续**：D1 修复时把该谓词进一步收窄到"普通十进制"，科学计数法与 `"0x1p3"`、`"1d"`
+  等形态也一并不再承载（见 D1）
 
 ### D3. Chinese：零宽字符清理破坏 emoji ZWJ 组合序列
 

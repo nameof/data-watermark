@@ -76,6 +76,27 @@ public class WatermarkerValuesApiTest {
         assertTrue("非 String 的非有限值不应被文本策略接管: " + types, types.isEmpty());
     }
 
+    /**
+     * D1 回归：科学计数法等"数值策略不接"的写法不再被数值策略认领。
+     * <p>旧实现会把 {@code "1E3"} 派给数值策略并改写成 {@code "999"/"1001"}；
+     * 现在这类值退化为文本承载（零宽/同形字），数值本身不会被改写。</p>
+     */
+    @Test
+    public void testCanWatermarkListTreatsExponentTextAsText() {
+        List<Object> values = Arrays.asList("1E3", "1.5E2", "0x1p3", "007");
+        Watermarker watermarker = new Watermarker(new WatermarkConfig(SECRET));
+        Set<WatermarkType> types = watermarker.canWatermark(values);
+        assertFalse("科学计数法等写法不应命中数值策略: " + types,
+                types.contains(WatermarkType.BIT_NUMERIC_LSB));
+        assertTrue("应退化为文本承载: " + types,
+                types.contains(WatermarkType.BIT_CHINESE_ZERO_WIDTH));
+
+        // 普通十进制不受影响
+        assertTrue("普通十进制仍应命中数值策略",
+                watermarker.canWatermark(Arrays.asList("123.45", 100L))
+                        .contains(WatermarkType.BIT_NUMERIC_LSB));
+    }
+
     // ==================== embed(List<?>) 基本功能 ====================
 
     @Test

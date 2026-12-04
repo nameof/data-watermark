@@ -75,19 +75,103 @@ public class NumericWatermarkStrategyTest {
     }
 
     /**
-     * 同类收口：有限值 + 极高精度放大后溢出 long 时，{@code Math.round} 会饱和成
-     * {@code Long.MAX_VALUE}（同样是静默改值），应报告未嵌入而非写坏数据。
+     * 同类收口：普通十进制但数值极大、位数极多时，{@code num * 10^precision} 会超出 long，
+     * {@code Math.round} 随之饱和成 {@code Long.MAX_VALUE}（同样是静默改值）——
+     * 应报告"未嵌入"，而不是写回一个荒唐的常数。
      */
     @Test
     public void testOverflowingScaleIsReportedAsNotEmbedded() {
-        String huge = "1.7976931348623157E308"; // 精度按小数部分长度算 → 放大 1e21 → 溢出
+        String huge = "123456789012345678901234.56"; // 26 位整数 + 2 位小数 → 放大 100 倍远超 long
+        assertTrue("它本身是合法的普通十进制，应通过 canWatermark", strategy.canWatermark(huge));
         BitEmbedResult r = strategy.embed(huge, 1, SECRET, 0L);
-        assertFalse("放大后溢出的文本数值应报告未嵌入", r.isEmbedded());
+        assertFalse("放大后溢出的数值应报告未嵌入", r.isEmbedded());
         assertEquals("失败时应原样返回", huge, r.getValue());
+        assertEquals("未嵌入的值提取应无票", -1, strategy.extract(huge, SECRET, 0L));
+    }
 
-        BitEmbedResult rd = strategy.embed(Double.MAX_VALUE, 1, SECRET, 0L);
-        assertFalse("Double.MAX_VALUE 不应被嵌入", rd.isEmbedded());
-        assertEquals("失败时应原样返回", Double.MAX_VALUE, rd.getValue());
+    /**
+     * D1 回归：只承载"普通十进制"写法。
+     * <p>写回路径是"按原值的小数位数重新格式化"，凡是位数口径失效（科学计数法）、
+     * 或写回会丢字符（前导零/正号/负零/空白/十六进制浮点/类型后缀）的写法，
+     * 一旦接手就会静默改值或改形态，必须挡在 {@code canWatermark} 之外。</p>
+     */
+    @Test
+    public void testCanWatermarkRejectsNonPlainDecimalNotation() {
+        String[] rejected = {
+                "1E3", "1.5E2", "1e3", "1E+3", "1E-3",     // 科学计数法：指数会被吞掉
+                "0x1p3", "1d", "1f",                        // parseDouble 额外接受的写法
+                ".5", "5.",                                 // 缺整数/小数部分，写回会补字符
+                "007", "+5", "-0", "-0.00",                 // 前导零 / 正号 / 负零（写回丢字符）
+                " 42", "42 ", "\t42",                       // 空白
+                "NaN", "Infinity", "-Infinity"              // 非有限值
+        };
+        for (String s : rejected) {
+            assertFalse("不应承载 [" + s + "]", strategy.canWatermark(s));
+        }
+        // Number 的序列化形态同样受同一口径约束
+        assertFalse("Double 1.0E7 的 toString 是科学计数法",
+                strategy.canWatermark(1.0E7));
+        assertFalse("Float 1.0E7 的 toString 是科学计数法",
+                strategy.canWatermark(1.0E7f));
+        assertFalse("BigDecimal(\"1E3\") 的 toString 是 \"1E+3\"",
+                strategy.canWatermark(new BigDecimal("1E3")));
+
+        // 普通十进制照常承载
+        String[] accepted = {"0", "0.5", "-0.5", "9", "-12", "42", "123.45", "10000.00", "3.14159"};
+        for (String s : accepted) {
+            assertTrue("应承载 [" + s + "]", strategy.canWatermark(s));
+        }
+        assertTrue("Integer 应承载", strategy.canWatermark(42));
+        assertTrue("Double 应承载", strategy.canWatermark(-0.75));
+        assertTrue("BigDecimal 应承载", strategy.canWatermark(new BigDecimal("99.99")));
+        assertTrue("Long 应承载", strategy.canWatermark(123456789L));
+    }
+
+    /**
+     * D1 回归：被拒绝的写法必须"原样返回 + 未嵌入 + 提取无票"。
+     * <p>旧实现下 {@code "1E3"} 会被写成 {@code "999"/"1001"}（指数丢失 + 数值改变），
+     * {@code "1.5E2"} 变成 {@code "150.001"} 之类。</p>
+     */
+    @Test
+    public void testNonPlainDecimalValueIsNeverModified() {
+        Object[] values = {"1E3", "1.5E2", "1e3", "0x1p3", "1d", "007", "+5", " 42 ",
+                Double.valueOf(1.0E7)};
+        for (Object v : values) {
+            for (int bit = 0; bit <= 1; bit++) {
+                BitEmbedResult r = strategy.embed(v, bit, SECRET, 0L);
+                assertFalse("[" + v + "] 不应被嵌入", r.isEmbedded());
+                assertEquals("[" + v + "] 必须原样返回", v, r.getValue());
+                assertEquals("[" + v + "] 提取应无票", -1, strategy.extract(v, SECRET, 0L));
+            }
+        }
+    }
+
+    /**
+     * 写回形态不变：普通十进制嵌入后仍是同样的小数位数，且数值差不超过 1 个最小精度单位——
+     * 这是"水印"与"改值"的分界线。
+     */
+    @Test
+    public void testPlainDecimalWriteBackKeepsNotation() {
+        String[] samples = {"0", "7", "-7", "42", "999", "-123", "0.5", "1.25", "-0.05",
+                "10000.00", "3.14159", "-999.999"};
+        for (String s : samples) {
+            for (int bit = 0; bit <= 1; bit++) {
+                BitEmbedResult r = strategy.embed(s, bit, SECRET, 3L);
+                assertTrue("[" + s + "] 应嵌入成功", r.isEmbedded());
+                String out = String.valueOf(r.getValue());
+                assertEquals("写回必须保持小数位数: " + s + " → " + out, decimals(s), decimals(out));
+                BigDecimal delta = new BigDecimal(out).subtract(new BigDecimal(s)).abs();
+                BigDecimal ulp = BigDecimal.ONE.movePointLeft(decimals(s));
+                assertTrue("扰动不应超过 1 个最小精度单位: " + s + " → " + out,
+                        delta.compareTo(ulp) <= 0);
+                assertEquals("应能提取出 bit " + bit, bit, strategy.extract(out, SECRET, 3L));
+            }
+        }
+    }
+
+    private static int decimals(String s) {
+        int dot = s.indexOf('.');
+        return dot < 0 ? 0 : s.length() - dot - 1;
     }
 
     @Test

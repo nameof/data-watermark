@@ -28,12 +28,26 @@ import java.util.Locale;
  * 如果数值被四舍五入到更低的精度，水印可能会丢失。
  * </p>
  * <p>
- * <b>只接受有限数值</b>：{@code NaN}／{@code Infinity}（含可被 {@link Double#parseDouble}
- * 接受的同名文本）不是可微扰的数值——{@code Math.round} 会把它们压成 {@code 0} 或
- * {@code Long.MAX_VALUE}，嵌入即改写原值，故 {@link #canWatermark(Object)} 一律拒绝。
+ * <b>只承载"普通十进制"写法</b>（见 {@link #isWatermarkableNumericText(String)}）：<br>
+ * 写回路径是"取原值的十进制位数 → 扰动末位 → 按同样位数格式化"，
+ * 因此凡是位数无法用 {@code indexOf('.')} 表达、或写回会换一种写法的输入都必须拒绝，
+ * 否则就会静默改值/改形态：
+ * <ul>
+ *   <li>科学计数法 {@code "1E3"}、{@code "1.5E2"}（位数口径失效，指数部分会被吞掉）</li>
+ *   <li>{@link Double#parseDouble} 额外接受的 {@code "0x1p3"}、{@code "1d"}、{@code ".5"}、{@code "5."}</li>
+ *   <li>前导零 {@code "007"}、正号 {@code "+5"}、负零 {@code "-0"}、带空白 {@code " 42 "}（写回会丢字符）</li>
+ *   <li>{@code NaN}／{@code Infinity}（{@code Math.round} 会把它们压成 {@code 0}／{@code Long.MAX_VALUE}）</li>
+ * </ul>
+ * 被拒绝的值由调用方按文本处理（或干脆不嵌入），不会再被本策略改写。
  * </p>
  */
 public class NumericWatermarkStrategy implements BitCarrierStrategy {
+
+    /**
+     * 可无损承载的十进制写法：可选负号 + 无前导零的整数部分 + 可选小数部分（小数点后必须有数字）。
+     */
+    private static final java.util.regex.Pattern PLAIN_DECIMAL =
+            java.util.regex.Pattern.compile("-?(?:0(?:\\.[0-9]+)?|[1-9][0-9]*(?:\\.[0-9]+)?)");
 
     @Override
     public WatermarkType type() {
@@ -45,35 +59,41 @@ public class NumericWatermarkStrategy implements BitCarrierStrategy {
         if (value == null) {
             return false;
         }
-        if (value instanceof Number) {
-            // 包装类同样可能装着 NaN / ±Infinity（Double、Float、BigDecimal 超出 double 范围等）
-            return Double.isFinite(((Number) value).doubleValue());
-        }
-        return isFiniteNumericText(value.toString());
+        // Number 与字符串走同一口径：写回统一是"按原值的十进制位数重新格式化"，
+        // 因此 Integer/Long/Double/BigDecimal 的值形态同样要能无损承载
+        // （Double.toString(1.0E7) = "1.0E7" 这类科学计数法就是不能承载的例子）。
+        return isWatermarkableNumericText(value.toString());
     }
 
     /**
-     * 判断文本能否被本策略当作数值安全处理（可解析且为有限值）。
+     * 判断文本能否被本策略当作数值安全承载：普通十进制写法 + 有限值 + 写回不丢字符。
      * <p>
-     * 语义与 {@link #canWatermark(Object)} 的文本分支完全一致，供
-     * {@code Watermarker} 计算稳定键时复用同一口径——否则会出现
-     * 「策略把它当文本没改、稳定键却按数值量化」的错配。
+     * 与 {@link #canWatermark(Object)} 完全同口径，供 {@code Watermarker} 计算稳定键时复用，
+     * 避免"策略把某值当文本没动、稳定键却按数值量化"（或反过来）导致嵌入/提取算出错开的位槽。
      * </p>
-     * <p>
-     * 注意 {@link Double#parseDouble} 对 {@code "NaN"}、{@code "Infinity"}、
-     * {@code "0x1p3"}、{@code "1d"} 等都返回成功，这里只放行<b>有限</b>数值；
-     * 其余形态交由调用方按文本处理。
-     * </p>
+     * <p>该判定刻意收得比 {@link Double#parseDouble} 窄：parseDouble 接受的
+     * {@code "NaN"}、{@code "Infinity"}、{@code "1E3"}、{@code "0x1p3"}、{@code "1d"}、
+     * {@code ".5"} 等写法，本策略都无法保证"扰动末位 + 原样写回"，一律拒绝。</p>
+     *
+     * @param text 待判定文本
+     * @return true 表示可安全嵌入/提取
      */
-    public static boolean isFiniteNumericText(String text) {
-        if (text == null || text.isEmpty()) {
+    public static boolean isWatermarkableNumericText(String text) {
+        if (text == null || text.isEmpty() || !PLAIN_DECIMAL.matcher(text).matches()) {
             return false;
         }
+        double d;
         try {
-            return Double.isFinite(Double.parseDouble(text));
+            d = Double.parseDouble(text);
         } catch (NumberFormatException e) {
             return false;
         }
+        // 超长十进制（几百位数字）会溢出成 Infinity，同样是"改不动、改就坏"的值
+        if (!Double.isFinite(d)) {
+            return false;
+        }
+        // 负零（"-0"、"-0.00"）写回时符号会丢（String.valueOf(0L) = "0"），不算无损
+        return !(d == 0.0 && text.charAt(0) == '-');
     }
 
     @Override
@@ -87,15 +107,11 @@ public class NumericWatermarkStrategy implements BitCarrierStrategy {
 
         // 将数值放大到整数域操作
         double factor = Math.pow(10, precision);
-        double scaledValue = num * factor;
-        // 放大后若超出 long 可表示范围（精度极高的极大值），Math.round 会饱和成
-        // Long.MAX_VALUE / Long.MIN_VALUE —— 等同于悄悄把原值改成一个荒唐的常数。
-        // 这类值改不动，只能如实报告"未嵌入"，绝不写坏数据。
-        if (!Double.isFinite(scaledValue)
-                || Math.abs(scaledValue) >= (double) Long.MAX_VALUE) {
+        Long scaledOrNull = scaleToLong(num, factor);
+        if (scaledOrNull == null) {
             return new BitEmbedResult(value, false);
         }
-        long scaled = Math.round(scaledValue);
+        long scaled = scaledOrNull;
 
         // 检查最低位奇偶性
         long absScaled = Math.abs(scaled);
@@ -131,9 +147,30 @@ public class NumericWatermarkStrategy implements BitCarrierStrategy {
         int precision = getPrecision(value);
 
         double factor = Math.pow(10, precision);
-        long scaled = Math.round(num * factor);
+        Long scaled = scaleToLong(num, factor);
+        // 放大溢出（同 embed 的拒绝条件）：这类值嵌入端本就不会写入，
+        // 提取时读到的奇偶性是 Math.round 饱和后的垃圾，不能当票
+        if (scaled == null) {
+            return -1;
+        }
 
         return (int) (Math.abs(scaled) % 2);
+    }
+
+    /**
+     * 把数值放大到"最小精度单位"整数域。
+     * <p>放大后若超出 long 可表示范围（位数极多/数值极大），{@link Math#round(double)}
+     * 会饱和成 {@code Long.MAX_VALUE}／{@code Long.MIN_VALUE} —— 此时既不能写入
+     * （会把原值改成荒唐常数），也不能读出（奇偶性是饱和值的，不是原值的）。</p>
+     *
+     * @return 缩放后的整数；不可信时返回 {@code null}
+     */
+    private static Long scaleToLong(double num, double factor) {
+        double scaled = num * factor;
+        if (!Double.isFinite(scaled) || Math.abs(scaled) >= (double) Long.MAX_VALUE) {
+            return null;
+        }
+        return Math.round(scaled);
     }
 
     /**
