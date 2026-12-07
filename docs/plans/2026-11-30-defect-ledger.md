@@ -4,7 +4,8 @@
 > 行号基线：2026-11-30 工作区（HEAD `ed5db31` + 列级 API 未提交改动之后）；策略类与 io 层
 > 自 2026-09-28 起未改动，database 层行号按当日复核更新。修复前请以磁盘代码为准。
 
-## 一、策略层缺陷（core/bit + core/simple，原 7 项 + 修复中新发现 D12，已修 3 项 / 未修 5 项）
+## 一、策略层缺陷（core/bit + core/simple，原 7 项【D5 经评估不做、已移出】+ 修复中新发现 D12，
+已修 4 项 D1/D2/D3/D12，未修 3 项【D4 经评估不做、D7 已修 Chinese 部分】）
 
 ### D1. Numeric：科学计数法文本被静默改数 —— ✅ 已修复（2026-12-04）
 
@@ -60,30 +61,65 @@
 - **后续**：D1 修复时把该谓词进一步收窄到"普通十进制"，科学计数法与 `"0x1p3"`、`"1d"`
   等形态也一并不再承载（见 D1）
 
-### D3. Chinese：零宽字符清理破坏 emoji ZWJ 组合序列
+### D3. Chinese：零宽字符清理破坏 emoji ZWJ 组合序列 —— ✅ 已修复（2026-12-07）
 
-- **位置**：`removeZeroWidthChars`（L104-113，无条件剥离 U+200B..U+200F，其中 U+200D 是 emoji ZWJ）
-- **现象**：👨‍👩‍👧 等组合 emoji 的 ZWJ 被剥掉 → emoji 拆散；同类逻辑在
-  `InvisiblePaddingStrategy`（L137-146）与 `Watermarker.stripZeroWidth` 同样存在
-- **修复方向**：剥离时跳过 U+200D，或仅在「两个非 ZWJ 字符之间」认定位槽
+- **位置（修复前）**：`ChineseTextWatermarkStrategy.removeZeroWidthChars`（L104-113）、
+  `InvisiblePaddingStrategy.removeZeroWidthChars`（L144-153）、`Watermarker.stripZeroWidth`（L1420-1427）
+  —— 三处都按 `U+200B..U+200F` 整段剥离
+- **现象（实测）**：`👨‍👩‍👧`（U+1F468 ZWJ U+1F469 ZWJ U+1F467）嵌入后 ZWJ 全被剥掉，
+  组合序列拆成三个独立 emoji；希伯来文尾部的 RLM（U+200F）同样被抹掉
+- **台账修正**：原记录说 `InvisiblePadding.extract` 遇原值真实 ZWJ 会“截出乱码”——
+  实测是循环在首个 ZWJ 处 `break`、`bits` 为空 → **返回 null（整格弃票）**，不是乱码
+- **修复**（三条一起改，缺一即退化）：
+  1. **载体归属**：Chinese 只插入并只清除 `U+200B`/`U+200C`；`U+200D`(ZWJ)、`U+200E/U+200F`(双向标记)
+     一律视为正文保留
+  2. **InvisiblePadding 只认末尾结构**：新增 `public static String stripTrailingPayload(String)`，
+     只剥离串尾的 `(ZWSP|ZWNJ){8k} + ZWJ`（可多层）；`embed` 预清理与 `canWatermark` 都用它
+  3. **提取锚定后缀**：`InvisiblePadding.extract` 改为「从后往前找终止符 ZWJ、回退收集 200B/200C、
+     要求 8 的倍数」，不再从“第一个零宽字符”起收集
+- **关键耦合（不一起改就坏）**：若只做第 1 步，原值 ZWJ 保留后旧 `extract` 会在首个 ZWJ 处 break →
+  载荷读不出（实测 `原值ZWJ保留 → null`）。所以第 3 步是第 1 步的前提
+- **连带修 D7（同一代码路径）**：`ChineseTextWatermarkStrategy` 的插入位改按 code point 计算，
+  并跳过 ZWJ 相邻位、变体选择符（U+FE00–FE0F）、肤色修饰符（U+1F3FB–1F3FF）、标签字符（U+E0020–E007F）、
+  键帽（U+20E3）、组合附加符、旗帜的两个区域指示符之间。修复前 `Math.abs(hash) % cleaned.length()`
+  按 UTF-16 码元取位：3 个 emoji 的串在 20 个 seed 里 **18 次产生孤立代理项**；修复后 0 次
+- **`Watermarker.stripZeroWidth`（稳定键去痕）同步**：先剥末尾 padding run、再剥剩余 200B/200C，
+  ZWJ 与双向标记保留。若先删 200B/200C，末尾只剩 ZWJ，结构认不出来 → 稳定键残留终止符 → 位槽漂移
+- **兼容性**：**无数据格式变更**。旧数据（bit 档单个载体 / simple 档末尾载荷）照读，
+  重埋幂等（`stripTrailingPayload` 可多层剥离）
+- **残余（已写入 javadoc）**：真实文本里的 ZWNJ（波斯语、天城文用它表意）与 bit 1 载体
+  无法区分，仍会被当旧水印清掉 → Chinese 策略仅面向中日韩文本，此类列勿选入承载列。
+  未做「必须含 CJK 才可嵌入」的收窄：那会让旧版嵌在非 CJK 文本上的数据提取路由失效
+- **回归测试**：`ChineseTextWatermarkStrategyTest`（`testEmojiZwjSequenceSurvivesEmbedding` /
+  `testNoLoneSurrogateProduced` / `testBidiMarksAndZwjAreNotStripped`）、
+  新增 `InvisiblePaddingStrategyTest`（6 例：emoji 保留 / 后缀锚定 / 重埋幂等 / 纯正文不误判 /
+  只有载荷不可嵌入）、新增 `WatermarkerZeroWidthTraceTest`（602 行表级 round-trip，
+  同时验证数据不变形与稳定键一致）；全量 **262/262 通过、0 跳过**（含 3 个真实 MySQL 集成用例）
 
-### D4. Latin：同形字归一化会改写真实的西里尔文本
+> 原 D5「InvisiblePadding 缺长度预检 → 短 VARCHAR 列溢出」**经评估不做，已移出台账**：
+> 触发条件是「单元格长度已贴近列上限」，属少数值；调用方确保目标列有余量即可，
+> 引入列元数据通道的成本与收益不成比例。`InvisiblePaddingStrategy` 的 javadoc 已声明
+> 该策略会追加 `8×payload字节+1` 个字符。
+
+### D4. Latin：同形字归一化会改写真实的西里尔文本 —— ⏸ 经评估不做（2026-12-07）
 
 - **位置**：`stripHomoglyphs`（L178-187）、embed bit0 分支（L104-105）
 - **现象**：数据原本就是俄语/乌克兰语等西里尔文本时，嵌入过程把西里尔字母替换为 ASCII
   → **语义被破坏**（这是改数据不是加水印）；`Watermarker.stableKey` 复用该方法，
   提取侧同样受影响
-- **修复方向**：嵌入前检测整列语言环境（如西里尔占比高则 Latin 不可用），或改用
-  不可见字符方案；至少在 javadoc 声明该策略只适用于拉丁语系数据
-
-### D5. InvisiblePadding：缺长度预检 → 短 VARCHAR 列溢出
-
-- **位置**：`embed`（L62-84，追加「UTF-8 字节数 × 8 + 1」个零宽字符，无列长校验）
-- **现象**：payload "WM2026"（6 字节）→ 追加 49 字符；写 MySQL 短 VARCHAR 抛
-  `Data truncation`（集成测试已用 filter 规避）
-- **修复方向**：embed 增加「原值长度 + 膨胀量 ≤ 列声明长度」预检（需调用方传入列元数据），
-  超限则该格跳过或整体失败；extract 侧（L87-132）「从第一个零宽字符起收集」对原文中间
-  含真实 ZWJ 的值会截断出乱码，可一并加固
+- **核实（2026-12-07 实测，比原记录更严重）**：`Latin.extract` 命中映射表里的西里尔字符就
+  **无条件返回 1**（不看 `canWatermark`）→ 纯西里尔列每格都投 1（实测 3000/3000）；
+  后果不止「提取侧受影响」：中文列正常嵌水印（conf 100%），只要提取 plan 里混进一列
+  Latin 可命中的混合文本（如 `Moscow офис 1`），**整次提取直接失败**
+  （“无法还原有效的水印载荷”），已端到端复现
+- **为什么不简单收紧 canWatermark**：`canWatermark` 是嵌入侧谓词，却被提取侧
+  `findBitStrategy` 复用。若收紧为“拒绝含同形字的值”，则已嵌入 bit1 的值（必含同形字）
+  在提取时不再命中该策略——自毁。修 D4 必须让 bit 档提取也改成痕迹探测，且 extract
+  本身能区分“真西里尔”与“被替换的 ASCII”
+- **处置**：**经用户评估不做**——本项目数据无西里尔文场景，投入产出不成比例。
+  若将来出现西里尔/多语种数据：推荐把 bit 从“整串有无同形字”改成“指定位点上的字符是否被替换”
+  （替换等长，位点可由 secret+seed+长度在两端复算），并把 canWatermark 收紧为
+  “不含任何西里尔”，同时提取侧路由改痕迹短路；**不要**只收紧 canWatermark
 
 ### D6. SuffixMarker：假阳性与边界缺陷
 
@@ -95,13 +131,16 @@
 - **修复方向**：payload 编码转义（如 base64）；插入位置用 `Math.floorMod`；插入点按
   code point 边界对齐
 
-### D7. 全策略：UTF-16 代理对可被从中间拆开
+### D7. 全策略：UTF-16 代理对可被从中间拆开 —— 🟡 Chinese 已修（2026-12-07，随 D3）
 
 - **位置**：全 core 包 `codePoint`/`Surrogate` 零命中（2026-11-30 全库扫描确认）；
   涉及 `Chinese` 插入位、`SuffixMarker` 插入位与 substring、`InvisiblePadding` 末尾追加
 - **现象**：插入/截断位置基于 `String.length()`（UTF-16 码元），落在代理对中间会产出
   孤代理项 → 字符损坏
-- **修复方向**：所有按位置操作改用 `codePointAt`/`offsetByCodePoints` 口径
+- **已修**：`ChineseTextWatermarkStrategy` 插入位改按 code point 偏移、落在字符簇边界
+  （实测 20 个 seed 的孤立代理项由 18 个降为 0，见 D3）
+- **未修**：`SuffixMarkerStrategy` 的插入位与 `substring` 仍按码元计算（`InvisiblePadding`
+  只在末尾追加，不受此影响）
 
 ### D12. Numeric：≥ 2^53 的数值"报成功但写不进去"，且先被 double 挪值 —— ✅ 已修复（2026-12-04，修复 D1 时实测发现）
 
@@ -170,6 +209,7 @@
   JDBC 用法段落已同步改为「实现 `DataSource` / `ChunkSource`，仓库不带内置 JDBC 实现」
 - **曾一并记录的子项**：「MySQL 专属表选项（`ENGINE=InnoDB …`）非 MySQL 库会语法错误」已过时——
   `writeTable` 中的该片段早已被 `if (isMySql())` 守卫（原 L99）
+
 
 ## 迁移说明
 

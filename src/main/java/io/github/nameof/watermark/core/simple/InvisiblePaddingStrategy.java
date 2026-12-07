@@ -28,6 +28,20 @@ import java.nio.charset.StandardCharsets;
  *   <li>需要 MySQL 表/列使用 utf8mb4 编码</li>
  * </ul>
  * </p>
+ * <p>
+ * <b>长度契约（调用方负责）</b>：本策略不感知目标列长度，嵌入后固定增加
+ * {@code 8 × payload的UTF-8字节数 + 1} 个字符（payload {@code "WM2026"} → +49 字符，
+ * utf8mb4 下约 +147 字节）。调用方应保证目标列有相应余量；贴近列上限的值不要选入
+ * simple 策略的承载列，否则写库时会抛 {@code Data truncation}（非严格 sql_mode 下
+ * 则是静默截断，水印会丢失）。
+ * </p>
+ * <p>
+ * <b>只管自己的痕迹</b>：载荷是追加在<b>末尾</b>的固定结构
+ * {@code (U+200B|U+200C){8×字节数} + U+200D}。因此嵌入前的清理与提取都只认末尾这一串，
+ * 不再剥离正文里的其它零宽字符——早期实现按 U+200B..U+200F 整段清空、提取又从
+ * "第一个零宽字符"起收集，会把 {@code 👨‍👩‍👧} 这类 emoji ZWJ 组合序列拆散，
+ * 且原值中间含真实 ZWJ 时整格读不出载荷。
+ * </p>
  */
 public class InvisiblePaddingStrategy implements SimpleWatermarkStrategy {
 
@@ -53,8 +67,8 @@ public class InvisiblePaddingStrategy implements SimpleWatermarkStrategy {
             return false;
         }
         String str = (String) value;
-        // 去除已有零宽字符后检查是否有实际内容
-        String cleaned = removeZeroWidthChars(str);
+        // 只剥掉自己追加的尾部载荷，正文内容（含 emoji 的 ZWJ）原样保留
+        String cleaned = stripTrailingPayload(str);
         return !cleaned.trim().isEmpty();
     }
 
@@ -65,8 +79,8 @@ public class InvisiblePaddingStrategy implements SimpleWatermarkStrategy {
             throw new IllegalArgumentException("值不支持零宽填充水印，仅支持非空文本: " + type());
         }
         String str = (String) value;
-        // 先清除已有零宽字符，避免多次嵌入叠加
-        str = removeZeroWidthChars(str);
+        // 先剥掉旧载荷，避免多次嵌入叠加
+        str = stripTrailingPayload(str);
 
         // 将载荷编码为零宽字符序列
         byte[] bytes = payload.getBytes(StandardCharsets.UTF_8);
@@ -90,71 +104,71 @@ public class InvisiblePaddingStrategy implements SimpleWatermarkStrategy {
         }
         String str = value.toString();
 
-        // 从零宽字符序列中提取载荷
-        int startIdx = findFirstZeroWidthChar(str);
-        if (startIdx < 0) {
-            return null;
-        }
-
-        // 收集零宽字符序列
-        StringBuilder bits = new StringBuilder();
-        for (int i = startIdx; i < str.length(); i++) {
-            char c = str.charAt(i);
-            if (c == ZWSP) {
-                bits.append('0');
-            } else if (c == ZWNJ) {
-                bits.append('1');
-            } else if (c == ZWJ) {
-                // 终止符，停止收集
-                break;
-            } else {
-                // 非零宽字符，序列结束
-                break;
+        // 载荷在末尾：从后往前找终止符，而不是从"第一个零宽字符"起收集
+        // （原值中间可能本来就有真实 ZWJ，那样会整格读不出）
+        for (int terminator = str.lastIndexOf(ZWJ); terminator >= 0;
+             terminator = str.lastIndexOf(ZWJ, terminator - 1)) {
+            int start = terminator;
+            while (start > 0 && isBitCarrier(str.charAt(start - 1))) {
+                start--;
             }
+            int bitCount = terminator - start;
+            if (bitCount == 0 || bitCount % 8 != 0) {
+                continue; // 不是本策略的载荷结构，继续往前找
+            }
+            return decode(str, start, terminator);
         }
 
-        // 解码 bit 序列为字节
-        String bitStr = bits.toString();
-        if (bitStr.length() % 8 != 0 || bitStr.isEmpty()) {
-            return null;
-        }
+        return null; // 未检测到本策略的载荷
+    }
 
-        byte[] bytes = new byte[bitStr.length() / 8];
+    /**
+     * 从 {@code [start, end)} 的零宽字符序列解码出载荷；长度为 8 的倍数由调用方保证。
+     */
+    private String decode(String s, int start, int end) {
+        int bitCount = end - start;
+        byte[] bytes = new byte[bitCount / 8];
         for (int i = 0; i < bytes.length; i++) {
             int b = 0;
             for (int j = 0; j < 8; j++) {
-                b = (b << 1) | (bitStr.charAt(i * 8 + j) - '0');
+                b = (b << 1) | (s.charAt(start + i * 8 + j) == ZWNJ ? 1 : 0);
             }
             bytes[i] = (byte) b;
         }
-
         return new String(bytes, StandardCharsets.UTF_8);
     }
 
-    /**
-     * 移除字符串中的零宽字符（U+200B ~ U+200F 范围）。
-     */
-    private String removeZeroWidthChars(String str) {
-        StringBuilder sb = new StringBuilder(str.length());
-        for (int i = 0; i < str.length(); i++) {
-            char c = str.charAt(i);
-            if (c < '\u200B' || c > '\u200F') {
-                sb.append(c);
-            }
-        }
-        return sb.toString();
+    private static boolean isBitCarrier(char c) {
+        return c == ZWSP || c == ZWNJ;
     }
 
     /**
-     * 查找字符串中第一个零宽字符的位置。
+     * 剥掉字符串<b>末尾</b>由本策略追加的载荷序列（{@code (ZWSP|ZWNJ){8k} + ZWJ}）。
+     * <p>
+     * 只认末尾结构，不碰正文里其它零宽字符（emoji 的 ZWJ、双向标记等）。
+     * 可反复剥离多层（多次嵌入叠加的场景），也供核心层计算稳定键时复用。
+     * </p>
+     *
+     * @param str 输入文本，可为 null
+     * @return 去掉尾部载荷后的文本；入参为 null 时返回 null
      */
-    private int findFirstZeroWidthChar(String str) {
-        for (int i = 0; i < str.length(); i++) {
-            char c = str.charAt(i);
-            if (c >= '\u200B' && c <= '\u200F') {
-                return i;
+    public static String stripTrailingPayload(String str) {
+        if (str == null) return null;
+        String current = str;
+        while (true) {
+            int end = current.length();
+            if (end == 0 || current.charAt(end - 1) != ZWJ) {
+                return current;
             }
+            int start = end - 1;
+            while (start > 0 && isBitCarrier(current.charAt(start - 1))) {
+                start--;
+            }
+            int bitCount = (end - 1) - start;
+            if (bitCount == 0 || bitCount % 8 != 0) {
+                return current;
+            }
+            current = current.substring(0, start);
         }
-        return -1;
     }
 }

@@ -108,4 +108,55 @@ public class ChineseTextWatermarkStrategyTest {
         String cleaned = embedded.replaceAll("[\\u200B-\\u200F]", "");
         assertEquals("去除零宽字符后应与原文一致", original, cleaned);
     }
+
+    // ==================== D3 回归：只管自己的痕迹 ====================
+
+    /** 一家三口（两个 ZWJ 连接三个 emoji） */
+    private static final String FAMILY = "\uD83D\uDC68\u200D\uD83D\uDC69\u200D\uD83D\uDC67";
+
+    private static String stripCarriers(String s) {
+        return s.replace("\u200B", "").replace("\u200C", "");
+    }
+
+    @Test
+    public void testEmojiZwjSequenceSurvivesEmbedding() {
+        for (int bit = 0; bit <= 1; bit++) {
+            BitEmbedResult r = strategy.embed(FAMILY, bit, SECRET, 11L);
+            assertTrue("emoji 值应可嵌入", r.isEmbedded());
+            String out = (String) r.getValue();
+            assertEquals("除 1 个载体外应与原值完全一致（ZWJ 不能被剥掉）", FAMILY, stripCarriers(out));
+            assertEquals("只应多出 1 个零宽字符", FAMILY.length() + 1, out.length());
+            assertEquals("提取应还原 bit " + bit, bit, strategy.extract(out, SECRET, 11L));
+        }
+    }
+
+    @Test
+    public void testNoLoneSurrogateProduced() {
+        String emoji = "\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00"; // 😀😀😀
+        for (long seed = 0; seed < 32; seed++) {
+            String out = (String) strategy.embed(emoji, (int) (seed % 2), SECRET, seed).getValue();
+            for (int i = 0; i < out.length(); i++) {
+                char c = out.charAt(i);
+                if (Character.isHighSurrogate(c)) {
+                    assertTrue("高代理项后必须紧跟低代理项（插入位拆开了代理对）",
+                            i + 1 < out.length() && Character.isLowSurrogate(out.charAt(i + 1)));
+                    i++;
+                } else {
+                    assertFalse("出现孤立低代理项（插入位拆开了代理对）", Character.isLowSurrogate(c));
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testBidiMarksAndZwjAreNotStripped() {
+        String hebrew = "\u05E9\u05DC\u05D5\u05DD\u200F"; // שלום + RLM
+        String out = (String) strategy.embed(hebrew, 0, SECRET, 5L).getValue();
+        assertTrue("U+200F 属正文内容，不应被剥离", out.contains("\u200F"));
+        assertEquals(hebrew, stripCarriers(out));
+
+        String withZwj = "a\u200Db";
+        String out2 = (String) strategy.embed(withZwj, 1, SECRET, 6L).getValue();
+        assertTrue("U+200D 属正文内容，不应被剥离", out2.contains("\u200D"));
+    }
 }

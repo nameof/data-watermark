@@ -1416,12 +1416,25 @@ public class Watermarker {
         }
     }
 
-    /** 剥离零宽字符（U+200B..U+200F）。 */
+    /**
+     * 剥离零宽水印痕迹，还原"原始值"。
+     * <p>
+     * 两步且顺序不能反：
+     * <ol>
+     *   <li>先剥<b>末尾</b>的 InvisiblePadding 载荷序列（{@code (ZWSP|ZWNJ){8k} + ZWJ}）——
+     *       若先删 ZWSP/ZWNJ，末尾只剩 ZWJ，结构就认不出来了；</li>
+     *   <li>再剥剩余的 ZWSP/ZWNJ（Chinese 载体，以及结构不完整时的残留位）。</li>
+     * </ol>
+     * U+200D（ZWJ）、U+200E/U+200F（双向标记）属于正文内容，一律保留——否则 emoji
+     * ZWJ 组合序列会被拆散，嵌入前后的稳定键也会不一致（导致位槽漂移）。
+     * </p>
+     */
     private String stripZeroWidth(String s) {
-        StringBuilder sb = new StringBuilder(s.length());
-        for (int i = 0; i < s.length(); i++) {
-            char c = s.charAt(i);
-            if (c < '\u200B' || c > '\u200F') sb.append(c);
+        String withoutPayload = InvisiblePaddingStrategy.stripTrailingPayload(s);
+        StringBuilder sb = new StringBuilder(withoutPayload.length());
+        for (int i = 0; i < withoutPayload.length(); i++) {
+            char c = withoutPayload.charAt(i);
+            if (c != '\u200B' && c != '\u200C') sb.append(c);
         }
         return sb.toString();
     }
