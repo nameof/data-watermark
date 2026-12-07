@@ -58,7 +58,6 @@ io.github.nameof.watermark/
 └── io/                                # 数据源抽象
     ├── DataSource.java                # 数据源接口
     ├── TableData.java                 # 表数据 DTO
-    ├── JdbcDataSource.java            # JDBC 实现
     └── CsvDataSource.java             # CSV 实现
 
 └── database/                          # 数据库适配层（2026-09 新增）
@@ -323,7 +322,10 @@ try (CsvDataSource csvSource = new CsvDataSource("/data/csv")) {
 }
 ```
 
-JDBC 场景同理：构造 `JdbcDataSource`（传入 `Connection`），按相同的 readTable → embed → writeTable 流程组合。
+JDBC 场景：直接实现 `io.DataSource`（整表 readTable → embed → writeTable），
+或实现 `database.ChunkSource` 交给 `DatabaseWatermarker` 走分块流式嵌入。
+仓库里没有内置的 JDBC 数据源实现——测试用的 `JdbcDataSource` 位于测试源集，
+不随发布产物提供。
 
 ## 两种模式对比
 

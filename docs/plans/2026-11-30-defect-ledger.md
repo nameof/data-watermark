@@ -124,7 +124,7 @@
   （含 2^53-1 的正向边界）；全量 252/252 通过
 - **代价**：≥ 2^53 的数值列不再承载水印（该列容量归零，嵌入会显式失败）
 
-## 二、database / io 层缺陷（共 4 项，均未修）
+## 二、database / io 层缺陷（共 4 项，已修 1 项 / 未修 3 项）
 
 ### D8. DatabaseEmbedResult：缺 success 字段 → 分块失败被静默聚合
 
@@ -157,14 +157,19 @@
 - 字段内换行：读侧逐行读会拆散，写侧加引号 → 不对称
 - 已对称、勿动的部分：BOM 处理与 `""` 转义（已实现）
 
-### D11. JdbcDataSource：表名/列名/WHERE 标识符拼接（SQL 注入面）
+### D11. JdbcDataSource：表名/列名/WHERE 标识符拼接（SQL 注入面）—— ✅ 已消除（2026-12-04）
 
-- **位置**：L49/51（`SELECT * FROM \` + tableName + \` WHERE ...`）、L109（INSERT 列清单）、
-  L141-142（`CREATE TABLE AS SELECT`）
-- **现象**：仅值走 `?` 参数化，标识符直接拼接；调用方传入不可信表名/WHERE 即注入
-- **修复方向**：标识符白名单校验（正则 `^[A-Za-z0-9_]+$`）+ 反引号包裹前校验；
-  或要求调用方保证来源（javadoc 声明 + 运行时校验双保险）
-- 另有 MySQL 专属表选项（L99-101 附近），非 MySQL 库会语法错误
+- **位置**：原 `src/main/.../io/JdbcDataSource.java` L49/51（`SELECT * FROM \` + tableName + \` WHERE ...`）、
+  L109（INSERT 列清单）、L141-142（`CREATE TABLE AS SELECT`）
+- **现象**：仅值走 `?` 参数化，标识符与 `whereClause` 直接拼接；调用方传入不可信表名/WHERE 即注入
+- **处置**：该类在正式代码中**零引用**（只有自己的单测用），已整体移到测试源集
+  （`src/test/java/.../io/JdbcDataSource.java`），不随发布产物提供 → 对外不再暴露拼接入口，
+  本条作为「API 面缺陷」关闭。测试 fixture 仍保留原写法，仅接受测试内的常量标识符，
+  javadoc 已注明「不得用于生产」
+- **连带**：`io.DataSource` 契约保留（`CsvDataSource` 仍实现它），README 的 io 包结构与
+  JDBC 用法段落已同步改为「实现 `DataSource` / `ChunkSource`，仓库不带内置 JDBC 实现」
+- **曾一并记录的子项**：「MySQL 专属表选项（`ENGINE=InnoDB …`）非 MySQL 库会语法错误」已过时——
+  `writeTable` 中的该片段早已被 `if (isMySql())` 守卫（原 L99）
 
 ## 迁移说明
 

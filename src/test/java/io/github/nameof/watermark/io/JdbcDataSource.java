@@ -5,10 +5,15 @@ import java.sql.*;
 import java.util.*;
 
 /**
- * JDBC 数据源实现。
+ * JDBC 数据源实现 —— <b>测试专用 fixture，不属于发布 API</b>。
  * <p>
- * 通过 JDBC 连接数据库，读取/写入表数据。
- * 支持传入 {@link Connection} 或 JDBC URL + 用户名 + 密码。
+ * 本类只存在于测试源集，不随发布产物提供。正式代码请直接实现 {@link DataSource}
+ * （或走 {@code database.ChunkSource} + {@code DatabaseWatermarker} 的流式接口），
+ * 这两个才是对外契约。
+ * </p>
+ * <p>
+ * 之所以仍留在 {@code io} 包，是为了复用 {@link DataSource} 的读写契约做对称性测试。
+ * 注意：表名、列名与 {@code whereClause} 都是字符串拼接，只可用于测试中的可信输入。
  * </p>
  */
 public class JdbcDataSource implements DataSource {
