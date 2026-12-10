@@ -250,7 +250,29 @@ public class DatabaseWatermarkerTest {
 
         assertEquals(0, embedResult.getChunksProcessed());
         assertEquals(0, embedResult.getRowsModified());
+        assertEquals(0, embedResult.getFailedChunks());
         assertEquals("空源不应触发回调", 0, callbacks.get());
+    }
+
+    @Test
+    public void multiChunk_failedChunksAreVisibleInAggregate() throws Exception {
+        DatabaseWatermarker wm = new DatabaseWatermarker(CONFIG);
+        // 两块可嵌入 + 一块纯数值（simple 无可用单元格）→ 1 个失败批
+        List<TableData> chunks = Arrays.asList(
+            sampleStringTable(3),
+            numericTable(2),
+            sampleStringTable(3)
+        );
+        AtomicInteger callbacks = new AtomicInteger();
+
+        DatabaseEmbedResult total = wm.embed(new InMemoryChunkSource(chunks), PAYLOAD, simplePlan(),
+            (modified, batch) -> callbacks.incrementAndGet());
+
+        assertEquals("只有成功批计入 chunksProcessed", 2, total.getChunksProcessed());
+        assertEquals("两个 3 行的成功块", 6, total.getRowsModified());
+        assertEquals("漏嵌的那一块必须能从返回值看出", 1, total.getFailedChunks());
+        assertTrue("hasFailures 应与失败数一致", total.hasFailures());
+        assertEquals("失败块不回调", 2, callbacks.get());
     }
 
     // ----------------------------------------------------------
@@ -346,6 +368,19 @@ public class DatabaseWatermarkerTest {
         StringBuilder sb = new StringBuilder(s.length() * times);
         for (int i = 0; i < times; i++) sb.append(s);
         return sb.toString();
+    }
+
+    /** 纯数值表：simple 策略无可用单元格，用于构造失败批 */
+    private static TableData numericTable(int rowCount) {
+        List<String> cols = Arrays.asList("name", "city");
+        List<Map<String, Object>> rows = new ArrayList<>();
+        for (int i = 0; i < rowCount; i++) {
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("name", i);
+            row.put("city", i * 100);
+            rows.add(row);
+        }
+        return new TableData("numeric", cols, rows);
     }
 
     /**

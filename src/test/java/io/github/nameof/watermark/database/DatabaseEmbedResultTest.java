@@ -14,6 +14,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -54,6 +55,8 @@ public class DatabaseEmbedResultTest {
         assertEquals(1, r.getStrategyUsage().size());
         assertEquals(Integer.valueOf(120), r.getStrategyUsage().get(WatermarkType.BIT_LATIN_HOMOGLYPH));
         assertEquals(modified, r.getModifiedTable());
+        assertEquals("成功单块不算失败批", 0, r.getFailedChunks());
+        assertFalse(r.hasFailures());
     }
 
     @Test
@@ -96,6 +99,9 @@ public class DatabaseEmbedResultTest {
         // chunksProcessed 仍为 1（记录"尝试处理了 1 块"，不论成功失败）
         assertEquals(1, r.getChunksProcessed());
         assertEquals(0, r.getCellsModified());
+        // 但失败必须单独可见：只看 chunksProcessed 会以为这一块正常
+        assertEquals("失败单块应标记 1 个失败批", 1, r.getFailedChunks());
+        assertTrue(r.hasFailures());
     }
 
     // ----------------------------------------------------------
@@ -112,6 +118,61 @@ public class DatabaseEmbedResultTest {
         assertTrue(r.getInvolvedColumns().isEmpty());
         assertTrue(r.getStrategyUsage().isEmpty());
         assertEquals(null, r.getModifiedTable());
+        assertEquals(0, r.getFailedChunks());
+        assertFalse(r.hasFailures());
+    }
+
+    @Test
+    public void aggregate_countsFailedPartials_soLeakageIsVisible() {
+        DatabaseEmbedResult ok = makeResult(1, 10, 100,
+                Arrays.asList("a"), strategyMap(WatermarkType.BIT_LATIN_HOMOGLYPH, 100));
+        WatermarkResult<List<Map<String, Object>>> failedCore = WatermarkResult.failure("no cells");
+        DatabaseEmbedResult failed = DatabaseEmbedResult.fromCore(failedCore, 4, 0, null);
+
+        DatabaseEmbedResult agg = DatabaseEmbedResult.aggregate(Arrays.asList(ok, failed));
+
+        assertEquals("两块都被尝试过", 2, agg.getChunksProcessed());
+        assertEquals("其中 1 块失败必须能从聚合结果看出", 1, agg.getFailedChunks());
+        assertTrue(agg.hasFailures());
+        // 失败块没有贡献单元格数
+        assertEquals(100, agg.getCellsModified());
+    }
+
+    @Test
+    public void aggregate_sumsFailedChunksAcrossPartials() {
+        WatermarkResult<List<Map<String, Object>>> failedCore = WatermarkResult.failure("no cells");
+        DatabaseEmbedResult f1 = DatabaseEmbedResult.fromCore(failedCore, 3, 0, null);
+        DatabaseEmbedResult f2 = DatabaseEmbedResult.fromCore(failedCore, 3, 0, null);
+
+        DatabaseEmbedResult agg = DatabaseEmbedResult.aggregate(Arrays.asList(f1, f2));
+
+        assertEquals(2, agg.getFailedChunks());
+        assertEquals(0, agg.getCellsModified());
+        assertEquals(0, agg.getInvolvedColumns().size());
+    }
+
+    @Test
+    public void aggregate_skippedFailedChunks_areCarriedIntoResult() {
+        // 流式会话只为成功批保留 partial，失败批必须由会话显式带进来
+        DatabaseEmbedResult ok = makeResult(1, 5, 50,
+                NO_COLS, strategyMap(WatermarkType.BIT_LATIN_HOMOGLYPH, 50));
+
+        DatabaseEmbedResult agg = DatabaseEmbedResult.aggregate(Collections.singletonList(ok), 3);
+
+        assertEquals(1, agg.getChunksProcessed());
+        assertEquals("没进 partials 的失败批也不能丢", 3, agg.getFailedChunks());
+        assertTrue(agg.hasFailures());
+    }
+
+    @Test
+    public void aggregate_emptyPartialsWithSkippedFailures_keepsFailureCount() {
+        DatabaseEmbedResult agg = DatabaseEmbedResult.aggregate(
+            Collections.<DatabaseEmbedResult>emptyList(), 2);
+
+        assertEquals(0, agg.getChunksProcessed());
+        assertEquals(0, agg.getRowsModified());
+        assertEquals(2, agg.getFailedChunks());
+        assertTrue(agg.hasFailures());
     }
 
     @Test

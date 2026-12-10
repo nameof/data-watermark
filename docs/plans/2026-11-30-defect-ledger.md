@@ -163,18 +163,26 @@
   （含 2^53-1 的正向边界）；全量 252/252 通过
 - **代价**：≥ 2^53 的数值列不再承载水印（该列容量归零，嵌入会显式失败）
 
-## 二、database / io 层缺陷（共 4 项，已修 1 项 / 未修 3 项）
+## 二、database / io 层缺陷（共 4 项，已修 2 项 D8/D11 / 未修 2 项 D9/D10）
 
-### D8. DatabaseEmbedResult：缺 success 字段 → 分块失败被静默聚合
+### D8. DatabaseEmbedResult：缺 success 字段 → 分块失败被静默聚合 —— ✅ 已修复（2026-12-08）
 
-- **位置**：字段清单 L37-47（chunksProcessed / rowsModified / cellsModified / involvedColumns /
-  strategyUsage / modifiedTable / cellsModifiedByColumn / modifiedRowCount，无 success/失败标记）；
-  `fromCore`（L209、L225 两个重载）对 core 软失败仍产出「正常」结果；
-  `aggregate`（L165）对所有 partial 无条件求和
-- **现象**：某块嵌入失败（如容量不足）时，聚合结果仍是 success 形态，失败块无任何标记
-- **注意**：`DatabaseEmbedResultTest.java:89-99` 已固化该语义——修复时需同步改测试
-  （新增字段/方法，不要改 `getRowsModified()` 旧语义，它被多处断言锁定）
-- **修复方向**：新增 `failedChunks` 计数或 per-chunk 状态列表，`aggregate` 汇总暴露
+- **位置**：字段清单（原无 success/失败标记）；`fromCore` 对 core 软失败仍产出「正常」结果；
+  `aggregate` 对所有 partial 无条件求和；`WatermarkSession.finish()` 调 `aggregateEmbed` 时不带失败数
+- **现象**：某块嵌入失败（如容量不足）时，聚合结果仍是 success 形态，失败块无任何标记。
+  `WatermarkSession` 内部有 `getFailedBatches()`，但一次式 `embed(ChunkSource, ...)` 只返回
+  `finish()` 的聚合结果，调用方拿不到会话 → **失败批数在返回路径上彻底丢失**
+- **修复**：
+  - `DatabaseEmbedResult` 新增 `failedChunks` 字段 + `getFailedChunks()` / `hasFailures()`；
+    单块 `fromCore` 以「`modifiedTable == null`」为判据记 1 个失败批
+  - `aggregate(List)` 汇总各 partial 的 `failedChunks`；新增包内
+    `aggregate(List, int skippedFailedChunks)` 承接「根本没进 partials 的失败批」
+  - `WatermarkSession.finish()` 改为 `aggregate(partials, failedBatches)`，聚合结果与
+    `getFailedBatches()` 口径一致 → 一次式 `embed(ChunkSource, ...)` 也能看出漏嵌
+- **兼容**：旧字段语义未动（`chunksProcessed` / `rowsModified` 仍只统计成功批；
+  单块失败时 `chunksProcessed` 仍为 1），仅新增字段与 getter
+- **测试**：`DatabaseEmbedResultTest` +4（失败单块标记、跨 partial 求和、skipped 计数、空列表带失败数）、
+  `WatermarkSessionTest` +1（全部批失败仍报失败数）、`DatabaseWatermarkerTest` +1（多块中 1 块失败可见）
 
 ### D9. DatabaseWatermarker：close() 异常在 partials 非空时被静默吞掉
 

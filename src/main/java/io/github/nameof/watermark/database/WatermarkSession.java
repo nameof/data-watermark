@@ -115,11 +115,16 @@ public final class WatermarkSession {
      * <p>聚合口径为「全部成功批求和」；{@code getModifiedTable()} 恒为 {@code null}
      * （多批无法合并为一张表）——写回已在 {@link #feed(TableData)} 阶段完成。
      *
-     * @return 跨批聚合结果；没有任何成功批时返回全零结果
+     * <p>失败批不在 partials 里，但它们的数量会并入结果的
+     * {@link DatabaseEmbedResult#getFailedChunks()}，与 {@link #getFailedBatches()} 一致。
+     * 因此调用方不必持有会话，也能从聚合结果判断有没有漏嵌。
+     *
+     * @return 跨批聚合结果；没有任何成功批时返回全零计数 + 失败批数的结果
      */
     public DatabaseEmbedResult finish() {
         if (aggregated == null) {
-            aggregated = DatabaseWatermarker.aggregateEmbed(partials);
+            // 失败批不进 partials，必须显式把计数带进聚合，否则「漏嵌」在结果里彻底消失
+            aggregated = DatabaseEmbedResult.aggregate(partials, failedBatches);
         }
         return aggregated;
     }

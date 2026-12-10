@@ -24,7 +24,13 @@ import java.util.Set;
  *   <li>累计修改了多少单元（{@link #getCellsModified()}）</li>
  *   <li>水印涉及的列名（{@link #getInvolvedColumns()}，跨块取并集去重）</li>
  *   <li>每种 {@link WatermarkType} 的单元使用数（{@link #getStrategyUsage()}）</li>
+ *   <li>失败的批数（{@link #getFailedChunks()}）</li>
  * </ul>
+ *
+ * <p><b>失败批是显式可查的</b>：{@code getFailedChunks() > 0} 表示本次多块嵌入中
+ * 有若干批一个单元格都没能改（无可用单元格 / 容量不足 / 载荷超长），调用方据此
+ * 告警或重试。这些批不计入 {@code chunksProcessed} / {@code rowsModified}，
+ * 所以只看旧字段会以为「处理得很完整」。
  *
  * <p>本对象不持有跨块合并的 {@code TableData}——core 嵌入为<b>深拷贝语义</b>：
  * 输入 {@code TableData} 不会被修改，单块嵌入的修改后数据通过
@@ -45,6 +51,8 @@ public final class DatabaseEmbedResult {
     private final Map<String, Integer> cellsModifiedByColumn;
     /** 实际被修改的行数（≥1 列被改的行，跨块求和；失败块为 0） */
     private final int modifiedRowCount;
+    /** 一个单元格都没能改的批数（含未进入 partials 的失败批） */
+    private final int failedChunks;
 
     DatabaseEmbedResult(int chunksProcessed,
                         int rowsModified,
@@ -53,7 +61,7 @@ public final class DatabaseEmbedResult {
                         EnumMap<WatermarkType, Integer> strategyUsage,
                         TableData modifiedTable) {
         this(chunksProcessed, rowsModified, cellsModified, involvedColumns, strategyUsage,
-                Collections.<String, Integer>emptyMap(), 0, modifiedTable);
+                Collections.<String, Integer>emptyMap(), 0, modifiedTable, 0);
     }
 
     DatabaseEmbedResult(int chunksProcessed,
@@ -64,6 +72,19 @@ public final class DatabaseEmbedResult {
                         Map<String, Integer> cellsModifiedByColumn,
                         int modifiedRowCount,
                         TableData modifiedTable) {
+        this(chunksProcessed, rowsModified, cellsModified, involvedColumns, strategyUsage,
+                cellsModifiedByColumn, modifiedRowCount, modifiedTable, 0);
+    }
+
+    DatabaseEmbedResult(int chunksProcessed,
+                        int rowsModified,
+                        int cellsModified,
+                        List<String> involvedColumns,
+                        EnumMap<WatermarkType, Integer> strategyUsage,
+                        Map<String, Integer> cellsModifiedByColumn,
+                        int modifiedRowCount,
+                        TableData modifiedTable,
+                        int failedChunks) {
         this.chunksProcessed = chunksProcessed;
         this.rowsModified = rowsModified;
         this.cellsModified = cellsModified;
@@ -74,6 +95,7 @@ public final class DatabaseEmbedResult {
                 : Collections.unmodifiableMap(new LinkedHashMap<>(cellsModifiedByColumn));
         this.modifiedRowCount = Math.max(0, modifiedRowCount);
         this.modifiedTable = modifiedTable;
+        this.failedChunks = Math.max(0, failedChunks);
     }
 
     /**
@@ -148,6 +170,28 @@ public final class DatabaseEmbedResult {
     }
 
     /**
+     * 失败的批数：这些批一个单元格都没能改（无可用单元格 / 容量不足 / 载荷超长）。
+     *
+     * <p>聚合结果里这个值**不会因为失败批没进 partials 而丢失**：
+     * {@link WatermarkSession#finish()} 会把会话累计的失败批数一并合入，
+     * 所以一次式 {@code embed(ChunkSource, ...)} 的返回值也能看出漏嵌。
+     *
+     * <p>单块结果里，取值只可能是 0（成功）或 1（该块失败）。
+     *
+     * @return 失败批数，≥0
+     */
+    public int getFailedChunks() {
+        return failedChunks;
+    }
+
+    /**
+     * 是否有批失败（等价于 {@code getFailedChunks() > 0}）。
+     */
+    public boolean hasFailures() {
+        return failedChunks > 0;
+    }
+
+    /**
      * 聚合多次单块嵌入的结果。
      *
      * <p>聚合规则：
@@ -157,6 +201,7 @@ public final class DatabaseEmbedResult {
      *   <li>{@code cellsModified}：求和</li>
      *   <li>{@code involvedColumns}：并集去重，保留首次出现顺序</li>
      *   <li>{@code strategyUsage}：每种 {@link WatermarkType} 的 value 求和</li>
+     *   <li>{@code failedChunks}：各 partial 的失败批数求和</li>
      *   <li>{@code modifiedTable}：聚合后置 {@code null}（无法表示合并的多块表）</li>
      * </ul>
      *
@@ -167,10 +212,27 @@ public final class DatabaseEmbedResult {
      * @return 聚合后的结果；若 partials 为空，返回全零结果
      */
     public static DatabaseEmbedResult aggregate(List<DatabaseEmbedResult> partials) {
+        return aggregate(partials, 0);
+    }
+
+    /**
+     * 聚合单块结果，并额外计入「根本没进 partials 的失败批」。
+     *
+     * <p>流式会话只为成功批保留 partial（失败批不进列表），因此它必须把
+     * {@code skippedFailedChunks} 传进来，否则聚合结果里的失败数会归零、
+     * 调用方看到的又是一份「全部成功」的统计。
+     *
+     * @param partials            单块结果列表
+     * @param skippedFailedChunks 未进入列表的失败批数，负值按 0 计
+     */
+    static DatabaseEmbedResult aggregate(List<DatabaseEmbedResult> partials,
+                                         int skippedFailedChunks) {
         Objects.requireNonNull(partials, "partials");
+        int failed = Math.max(0, skippedFailedChunks);
         if (partials.isEmpty()) {
             return new DatabaseEmbedResult(0, 0, 0,
-                Collections.emptyList(), new EnumMap<>(WatermarkType.class), null);
+                Collections.<String>emptyList(), new EnumMap<>(WatermarkType.class),
+                Collections.<String, Integer>emptyMap(), 0, null, failed);
         }
 
         int chunks = 0;
@@ -192,10 +254,11 @@ public final class DatabaseEmbedResult {
                 byColumn.merge(e.getKey(), e.getValue(), Integer::sum);
             }
             modifiedRows += p.modifiedRowCount;
+            failed += p.failedChunks;
         }
 
         return new DatabaseEmbedResult(chunks, rows, cells, new ArrayList<>(cols), usage,
-                byColumn, modifiedRows, null);
+                byColumn, modifiedRows, null, failed);
     }
 
     /**
@@ -247,6 +310,8 @@ public final class DatabaseEmbedResult {
                 (cellsModifiedByColumn == null || cellsModifiedByColumn.isEmpty())
                         ? core.getModifiedCellsByColumn() : cellsModifiedByColumn;
         int effectiveRows = modifiedRowCount >= 0 ? modifiedRowCount : core.getModifiedRowCount();
+        // 失败判据与 getModifiedTable() 口径一致：没有可写回的修改后数据 = 该批没嵌进去
+        int failed = modifiedTable == null ? 1 : 0;
         return new DatabaseEmbedResult(
             1,
             rowsInChunk,
@@ -255,7 +320,8 @@ public final class DatabaseEmbedResult {
             usage,
             effectiveByColumn,
             effectiveRows,
-            modifiedTable
+            modifiedTable,
+            failed
         );
     }
 
@@ -282,6 +348,7 @@ public final class DatabaseEmbedResult {
             ", strategies=" + strategyUsage +
             ", cellsByColumn=" + cellsModifiedByColumn +
             ", modifiedRows=" + modifiedRowCount +
+            ", failedChunks=" + failedChunks +
             '}';
     }
 }

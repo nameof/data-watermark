@@ -72,6 +72,7 @@ public class WatermarkSessionTest {
         assertEquals("strategyUsage", expected.getStrategyUsage(), actual.getStrategyUsage());
         assertEquals("cellsModifiedByColumn",
             expected.getCellsModifiedByColumn(), actual.getCellsModifiedByColumn());
+        assertEquals("failedChunks", expected.getFailedChunks(), actual.getFailedChunks());
 
         assertEquals("聚合结果不含合并表", null, actual.getModifiedTable());
         assertEquals(3, session.getBatchesFed());
@@ -152,8 +153,30 @@ public class WatermarkSessionTest {
         DatabaseEmbedResult total = session.finish();
         assertEquals("失败批不计入 chunksProcessed", 2, total.getChunksProcessed());
         assertEquals("失败批的行不应计入 rowsModified", 10, total.getRowsModified());
+        // 失败批不进 partials，但必须能从 finish() 的返回值看出来，否则就是静默漏嵌
+        assertEquals("聚合结果必须带上失败批数", 1, total.getFailedChunks());
+        assertTrue(total.hasFailures());
         assertEquals(3, session.getBatchesFed());
         assertEquals(1, session.getFailedBatches());
+        assertEquals("会话与聚合结果的失败数口径一致",
+            session.getFailedBatches(), total.getFailedChunks());
+    }
+
+    @Test
+    public void session_allBatchesFailed_reportsFailuresEvenWithoutSuccessStats() {
+        DatabaseWatermarker wm = new DatabaseWatermarker(CONFIG);
+        WatermarkSession session = wm.newEmbedSession(PAYLOAD, simplePlan());
+
+        session.feed(numericTable(3));
+        session.feed(numericTable(2));
+
+        DatabaseEmbedResult total = session.finish();
+
+        assertEquals("没有任何成功批", 0, total.getChunksProcessed());
+        assertEquals(0, total.getRowsModified());
+        assertEquals("全部失败也必须可见", 2, total.getFailedChunks());
+        assertTrue(total.hasFailures());
+        assertEquals(2, session.getFailedBatches());
     }
 
     // ----------------------------------------------------------
