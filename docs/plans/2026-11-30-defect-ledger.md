@@ -163,7 +163,7 @@
   （含 2^53-1 的正向边界）；全量 252/252 通过
 - **代价**：≥ 2^53 的数值列不再承载水印（该列容量归零，嵌入会显式失败）
 
-## 二、database / io 层缺陷（共 4 项，已修 2 项 D8/D11 / 未修 2 项 D9/D10）
+## 二、database / io 层缺陷（共 4 项，已修 3 项 D8/D9/D11 / 未修 1 项 D10）
 
 ### D8. DatabaseEmbedResult：缺 success 字段 → 分块失败被静默聚合 —— ✅ 已修复（2026-12-08）
 
@@ -184,14 +184,23 @@
 - **测试**：`DatabaseEmbedResultTest` +4（失败单块标记、跨 partial 求和、skipped 计数、空列表带失败数）、
   `WatermarkSessionTest` +1（全部批失败仍报失败数）、`DatabaseWatermarkerTest` +1（多块中 1 块失败可见）
 
-### D9. DatabaseWatermarker：close() 异常在 partials 非空时被静默吞掉
+### D9. DatabaseWatermarker：close() 异常在 partials 非空时被静默吞掉 —— ✅ 已修复（2026-12-08）
 
-- **位置**：embed 路径 L334-340、extract 路径 L375-380
-  （`catch (Exception closeEx) { if (partials.isEmpty()) throw closeEx; }`）
-- **现象**：`nextChunk` 中途抛异常后，`source.close()` 的清理异常被吞，资源泄漏无日志
-- **注意**：`hasNext`/`nextChunk` 的硬异常是**透传**的，不要改错地方；此处是有意设计
-  （不掩盖主异常），缺陷仅在「吞掉且无任何记录」
-- **修复方向**：吞掉时至少 `closeEx.addSuppressed(mainEx)` 或打日志
+- **位置**：embed 路径、extract 路径的 `finally { try { source.close(); } catch (Exception closeEx) {
+  if (batchesFed == 0 / partials.isEmpty()) throw closeEx; } }`
+- **实际缺陷**（比「无日志」更严重，原条目低估）：
+  1. 正常读完所有块后 close 失败 → **静默吞掉**，调用方拿到「成功」，连接/游标泄漏无任何记录
+  2. 第一块就抛异常（批数为 0）→ `throw closeEx` 会**顶替正在传播的主异常**，报错指向「关闭失败」
+  3. 中途抛异常且 close 也失败 → 主异常保留，但 close 异常完全消失（未挂 suppressed）
+  - 根因：用「已读几批」这个状态去猜「有没有主异常」，两个方向都会判错
+- **修复**：抽出 `closeSource(source, primary)`：
+  - `primary != null` → `primary.addSuppressed(closeEx)`，主异常照常抛出
+  - `primary == null` → close 异常直接上抛，不再静默
+  - 调用点改为 `catch (Exception|Error) → closeSource(source, e); throw e;` + 正常路径 `closeSource(source, null)`
+- **兼容**：`hasNext`/`nextChunk` 的硬异常仍原样透传；仅改变 close 异常的处置方式
+- **行为变化（有意）**：读完数据但 close 失败时，方法会抛异常而不是返回成功结果
+- **测试**：`DatabaseWatermarkerTest` +4（embed/extract 各覆盖「成功后 close 失败上抛」
+  与「主异常不被顶替、close 挂 suppressed」）
 
 ### D10. CsvDataSource：读写不对称（8 条，未修）
 

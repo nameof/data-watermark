@@ -352,20 +352,20 @@ public final class DatabaseWatermarker {
     /**
      * 对 {@link ChunkSource} 的全部数据块流式嵌入，使用指定列计划，每块成功后回调写回。
      *
-     * <p>每块独立嵌入完整载荷与头部；失败块（无可用单元格 / 容量不足）不回调、不计入聚合，
-     * 可在 {@link WatermarkSession#getFailedBatches()} 的口径下自行排查——如需失败明细，
-     * 直接用 {@link #newEmbedSession(String, ColumnPlan)} + {@link WatermarkSession#feed} 逐批判断
-     * {@code getModifiedTable() == null}。
+     * <p>每块独立嵌入完整载荷与头部；失败块（无可用单元格 / 容量不足）不回调、
+     * 不计入 {@code chunksProcessed}，但会计入返回结果的
+     * {@link DatabaseEmbedResult#getFailedChunks()}——漏嵌必须能从返回值看出来。
      *
-     * <p>{@link ChunkSource#close()} 在本方法返回前被调用（无论成功还是异常）；
-     * 关源异常不掩盖主异常，仅在尚未读到任何块时上抛。
+     * <p>{@link ChunkSource#close()} 在本方法返回前必定被调用：
+     * 正常结束时 close 异常直接上抛（不静默）；中途已抛异常时，close 异常挂到其
+     * {@code suppressed} 上，主异常照常抛出，不会被关闭失败顶替。
      *
      * @param source   数据源
      * @param payload  水印载荷
      * @param plan     列计划；{@code null} 等同于 {@link ColumnPlan#auto()}
      * @param callback 每块成功后的写回回调，非 {@code null}
-     * @return 成功批的跨块聚合统计
-     * @throws Exception {@code ChunkSource} 或 {@code callback} 抛出的异常
+     * @return 成功批的跨块聚合统计（含失败批数）
+     * @throws Exception {@code ChunkSource}、{@code callback} 或 {@code close()} 抛出的异常
      */
     public DatabaseEmbedResult embed(ChunkSource source, String payload, ColumnPlan plan,
                                      ChunkEmbedCallback callback) throws Exception {
@@ -382,14 +382,14 @@ public final class DatabaseWatermarker {
                     callback.onChunkEmbedded(modified, batch);
                 }
             }
-        } finally {
-            try {
-                source.close();
-            } catch (Exception closeEx) {
-                // 关闭异常不掩盖主异常：已读到数据说明中途可能已抛异常，静默吞掉 close 异常
-                if (session.getBatchesFed() == 0) throw closeEx;
-            }
+        } catch (Exception primary) {
+            closeSource(source, primary);
+            throw primary;
+        } catch (Error primary) {
+            closeSource(source, primary);
+            throw primary;
         }
+        closeSource(source, null);
         return session.finish();
     }
 
@@ -408,10 +408,14 @@ public final class DatabaseWatermarker {
      *
      * <p>输入数据不会被修改（提取是只读操作）。
      *
+     * <p>{@link ChunkSource#close()} 必定被调用：正常结束时 close 异常直接上抛；
+     * 中途已抛异常时 close 异常挂 {@code suppressed}，不覆盖主异常。
+     *
      * @param source 数据源，按块顺序提供数据
      * @param types  候选策略白名单；null/空表示全部
      * @return 跨块聚合后的提取结果
-     * @throws Exception 透传 {@link ChunkSource#hasNext()} / {@link ChunkSource#nextChunk()} 抛出的异常
+     * @throws Exception 透传 {@link ChunkSource#hasNext()} / {@link ChunkSource#nextChunk()}
+     *         或 {@link ChunkSource#close()} 抛出的异常
      */
     public DatabaseExtractResult extract(ChunkSource source, List<WatermarkType> types) throws Exception {
         Objects.requireNonNull(source, "source");
@@ -422,13 +426,14 @@ public final class DatabaseWatermarker {
                 TableData chunk = source.nextChunk();
                 partials.add(extract(chunk, types));
             }
-        } finally {
-            try {
-                source.close();
-            } catch (Exception closeEx) {
-                if (partials.isEmpty()) throw closeEx;
-            }
+        } catch (Exception primary) {
+            closeSource(source, primary);
+            throw primary;
+        } catch (Error primary) {
+            closeSource(source, primary);
+            throw primary;
         }
+        closeSource(source, null);
         return aggregateExtract(partials);
     }
 
@@ -452,6 +457,29 @@ public final class DatabaseWatermarker {
     // ============================================================
     // 内部辅助
     // ============================================================
+
+    /**
+     * 关闭数据源，并按「是否已有主异常」决定 close 异常的去向。
+     *
+     * <p>不能用「已读了几批」之类的状态去猜有没有主异常——那个判据两头都会错：
+     * 正常读完再 close 失败会被静默吞掉（调用方以为成功，实则连接泄漏）；
+     * 第一块就失败时 close 异常会把真正的异常顶替掉。这里改为显式传主异常：
+     * <ul>
+     *   <li>{@code primary != null}：close 异常挂 {@code suppressed}，主异常照常向外抛</li>
+     *   <li>{@code primary == null}：close 异常直接上抛，不静默</li>
+     * </ul>
+     */
+    private static void closeSource(ChunkSource source, Throwable primary) throws Exception {
+        try {
+            source.close();
+        } catch (Exception closeEx) {
+            if (primary != null) {
+                primary.addSuppressed(closeEx);
+            } else {
+                throw closeEx;
+            }
+        }
+    }
 
     /**
      * 统计被 core 修改的单元格数。

@@ -5,6 +5,7 @@ import io.github.nameof.watermark.core.WatermarkType;
 import io.github.nameof.watermark.io.TableData;
 import org.junit.Test;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -313,6 +314,64 @@ public class DatabaseWatermarkerTest {
         }
     }
 
+    @Test
+    public void chunkSource_closeFailureAfterSuccess_propagates() {
+        // 读完所有块后 close 失败：不能再静默，否则连接泄漏而调用方以为成功
+        CloseThrowingChunkSource source =
+            new CloseThrowingChunkSource(Collections.singletonList(sampleStringTable(2)));
+
+        try {
+            new DatabaseWatermarker(CONFIG).embed(source, PAYLOAD, simplePlan(), (modified, batch) -> { });
+            fail("close() 失败必须上抛，不能被静默吞掉");
+        } catch (Exception expected) {
+            assertTrue("应抛出 close 自身的异常: " + expected, expected.getMessage().contains("close failed"));
+            assertTrue(source.closed);
+        }
+    }
+
+    @Test
+    public void chunkSource_closeFailureDoesNotMaskPrimaryExceptionOnEmbed() {
+        ThrowingAndCloseThrowingChunkSource source = new ThrowingAndCloseThrowingChunkSource();
+
+        try {
+            new DatabaseWatermarker(CONFIG).embed(source, PAYLOAD, simplePlan(), (modified, batch) -> { });
+            fail("expected primary exception");
+        } catch (Exception expected) {
+            assertEquals("主异常必须是真正的原因，不能被 close 异常顶替",
+                "source failure", expected.getMessage());
+            assertEquals(IllegalStateException.class, expected.getClass());
+            assertEquals("close 异常应挂在 suppressed 上", 1, expected.getSuppressed().length);
+            assertTrue(expected.getSuppressed()[0].getMessage().contains("close failed"));
+            assertTrue(source.closed);
+        }
+    }
+
+    @Test
+    public void extract_closeFailureAfterSuccess_propagates() {
+        CloseThrowingChunkSource source =
+            new CloseThrowingChunkSource(Collections.singletonList(sampleStringTable(2)));
+
+        try {
+            new DatabaseWatermarker(CONFIG).extract(source);
+            fail("close() 失败必须上抛");
+        } catch (Exception expected) {
+            assertTrue(expected.getMessage().contains("close failed"));
+        }
+    }
+
+    @Test
+    public void extract_closeFailureDoesNotMaskPrimaryException() {
+        ThrowingAndCloseThrowingChunkSource source = new ThrowingAndCloseThrowingChunkSource();
+
+        try {
+            new DatabaseWatermarker(CONFIG).extract(source);
+            fail("expected primary exception");
+        } catch (Exception expected) {
+            assertEquals("source failure", expected.getMessage());
+            assertEquals(1, expected.getSuppressed().length);
+        }
+    }
+
     // ----------------------------------------------------------
     // 静态聚合便捷方法
     // ----------------------------------------------------------
@@ -432,6 +491,60 @@ public class DatabaseWatermarkerTest {
         @Override
         public void close() {
             closed = true;
+        }
+    }
+
+    /**
+     * 正常提供数据、但 {@code close()} 抛异常的 ChunkSource。
+     * 用于验证「读完数据后关源失败」不再被静默吞掉。
+     */
+    static class CloseThrowingChunkSource implements ChunkSource {
+        private final List<TableData> chunks;
+        private int cursor;
+        boolean closed = false;
+
+        CloseThrowingChunkSource(List<TableData> chunks) {
+            this.chunks = chunks;
+        }
+
+        @Override
+        public boolean hasNext() {
+            return cursor < chunks.size();
+        }
+
+        @Override
+        public TableData nextChunk() {
+            if (!hasNext()) throw new IllegalStateException("no more chunks");
+            return chunks.get(cursor++);
+        }
+
+        @Override
+        public void close() throws Exception {
+            closed = true;
+            throw new IOException("close failed");
+        }
+    }
+
+    /**
+     * 读数据与关源都失败的 ChunkSource，用于验证 close 异常不会顶替主异常。
+     */
+    static class ThrowingAndCloseThrowingChunkSource implements ChunkSource {
+        boolean closed = false;
+
+        @Override
+        public boolean hasNext() throws Exception {
+            throw new IllegalStateException("source failure");
+        }
+
+        @Override
+        public TableData nextChunk() {
+            throw new IllegalStateException("not reachable");
+        }
+
+        @Override
+        public void close() throws Exception {
+            closed = true;
+            throw new IOException("close failed");
         }
     }
 
