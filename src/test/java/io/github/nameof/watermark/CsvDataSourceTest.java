@@ -172,21 +172,30 @@ public class CsvDataSourceTest {
     }
 
     @Test(expected = IllegalArgumentException.class)
-    public void testWriteEmptyDataRejected() throws Exception {
+    public void testWriteTableWithoutColumnsRejected() throws Exception {
+        // 没有列定义就写不出表头：明确拒绝（读回来会变成 0 列，属于静默失真）
         new CsvDataSource(TEST_DIR).writeTable(
-                new TableData("t", Arrays.asList("a"), new ArrayList<Map<String, Object>>()), "t");
+                new TableData("t", new ArrayList<String>(), new ArrayList<Map<String, Object>>()), "t");
     }
 
     @Test
-    public void testWhereClauseIgnoredWithAllRowsReturned() throws Exception {
+    public void testWriteHeaderOnlyTableRoundTrips() throws Exception {
+        // 「有列无行」应可写出，且读回列名一致、0 行（与空文件可读对称）
+        CsvDataSource csvDs = new CsvDataSource(TEST_DIR);
+        csvDs.writeTable(new TableData("t", Arrays.asList("a", "b"),
+                new ArrayList<Map<String, Object>>()), "header_only_write");
+
+        TableData back = csvDs.readTable("header_only_write");
+        assertEquals(Arrays.asList("a", "b"), back.getColumnNames());
+        assertEquals(0, back.getRowCount());
+    }
+
+    @Test(expected = UnsupportedOperationException.class)
+    public void testWhereClauseRejected() throws Exception {
         writeRawCsv("where_test.csv", "id,name\n1,张三\n2,李四\n");
 
-        CsvDataSource csvDs = new CsvDataSource(TEST_DIR);
-        // CSV 不支持 WHERE，应忽略条件返回全部数据
-        TableData data = csvDs.readTable("where_test", "id > 1");
-        csvDs.close();
-
-        assertEquals("WHERE 应被忽略，返回全部 2 行", 2, data.getRowCount());
+        // CSV 无法执行 WHERE：抛异常而不是静默返回全表（后者会被当成"已过滤"）
+        new CsvDataSource(TEST_DIR).readTable("where_test", "id > 1");
     }
 
     @Test
@@ -226,8 +235,104 @@ public class CsvDataSourceTest {
         assertEquals(4.5, (Double) row.get("b"), 1e-9);
         assertTrue("超出 int 范围的应解析为 Long", row.get("c") instanceof Long);
         assertEquals(9999999999L, row.get("c"));
-        // 已知行为：前导零数字串会丢失前导零（07 → 7），此处固化该行为
-        assertEquals(7, row.get("d"));
+        // 无损判据：007 → 7 后 toString 与原文本不一致，故保持字符串（否则写回会变成 "7"）
+        assertTrue("前导零数字串应保持 String", row.get("d") instanceof String);
+        assertEquals("007", row.get("d"));
+    }
+
+    // ==================== 往返无损（D10） ====================
+
+    @Test
+    public void testRoundTripPreservesTextualForm() throws Exception {
+        // 这些值一旦被"规范化"就会改变业务含义，必须逐字写回
+        String[][] samples = {
+                {"007", "数字串前导零"},
+                {"1.00", "小数尾随零"},
+                {"+42", "正号"},
+                {"1.5E3", "科学计数法"},
+                {"1.23456789012345678", "超出 double 精度"},
+                {"-0.00", "负零"},
+                {"   ", "仅空格的字段"},
+                {" 张三 ", "首尾空格"},
+                {"第一行\n第二行", "字段内换行"},
+                {"包含,逗号", "字段内逗号"},
+                {"say \"hi\"", "字段内引号"},
+        };
+
+        List<String> columns = Collections.singletonList("v");
+        List<Map<String, Object>> rows = new ArrayList<>();
+        for (String[] s : samples) {
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("v", s[0]);
+            rows.add(row);
+        }
+
+        CsvDataSource csvDs = new CsvDataSource(TEST_DIR);
+        csvDs.writeTable(new TableData("rt", columns, rows), "rt_out");
+        TableData back = csvDs.readTable("rt_out");
+        csvDs.close();
+
+        assertEquals("行数必须一致（字段内换行不得拆成多行）", samples.length, back.getRowCount());
+        for (int i = 0; i < samples.length; i++) {
+            assertEquals("往返应逐字一致：" + samples[i][1],
+                    samples[i][0], back.getRows().get(i).get("v"));
+        }
+    }
+
+    @Test
+    public void testReadRawFilePreservesWhitespaceAndLeadingZeros() throws Exception {
+        // 外部文件（未经本类写出）读进来也不应被改写
+        writeRawCsv("raw.csv", "code,price,name\n007,1.00,\" 张三 \"\n");
+
+        CsvDataSource csvDs = new CsvDataSource(TEST_DIR);
+        TableData data = csvDs.readTable("raw");
+        csvDs.close();
+
+        Map<String, Object> row = data.getRows().get(0);
+        assertEquals("前导零应保留", "007", row.get("code"));
+        assertEquals("尾随零应保留", "1.00", row.get("price"));
+        assertEquals("引号内首尾空格应保留", " 张三 ", row.get("name"));
+    }
+
+    @Test
+    public void testWhitespaceOnlyFieldIsNotTreatedAsBlankLine() throws Exception {
+        // 仅含空格的字段是一条正常记录，不能当空行丢掉（丢行会让整表错位）
+        writeRawCsv("spaces.csv", "a,b\n1,x\n   ,\n2,y\n");
+
+        CsvDataSource csvDs = new CsvDataSource(TEST_DIR);
+        TableData data = csvDs.readTable("spaces");
+        csvDs.close();
+
+        assertEquals("空格行不应被丢弃", 3, data.getRowCount());
+        assertEquals("   ", data.getRows().get(1).get("a"));
+        assertEquals(2, data.getRows().get(2).get("a"));
+    }
+
+    @Test
+    public void testMultilineFieldStaysOneRow() throws Exception {
+        // 手工构造带引号换行的文件：一行记录跨两个物理行
+        writeRawCsv("multi.csv", "id,note\n1,\"第一行\n第二行\"\n2,普通备注\n");
+
+        CsvDataSource csvDs = new CsvDataSource(TEST_DIR);
+        TableData data = csvDs.readTable("multi");
+        csvDs.close();
+
+        assertEquals("跨行字段应仍是一行", 2, data.getRowCount());
+        assertEquals("第一行\n第二行", data.getRows().get(0).get("note"));
+        assertEquals(2, data.getRows().get(1).get("id"));
+    }
+
+    @Test
+    public void testCrlfLineEndings() throws Exception {
+        writeRawCsv("crlf.csv", "a,b\r\n1,x\r\n2,y\r\n");
+
+        CsvDataSource csvDs = new CsvDataSource(TEST_DIR);
+        TableData data = csvDs.readTable("crlf");
+        csvDs.close();
+
+        assertEquals(2, data.getRowCount());
+        assertEquals("x", data.getRows().get(0).get("b"));
+        assertEquals("y", data.getRows().get(1).get("b"));
     }
 
     @Test
